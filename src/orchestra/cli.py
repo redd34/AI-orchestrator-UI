@@ -19,6 +19,7 @@ Both the checkpointer and the registry live under one directory, chosen by `ORCH
 
 from __future__ import annotations
 
+import json
 import os
 import uuid
 from collections.abc import Callable, Iterator
@@ -29,6 +30,7 @@ from typing import Annotated, Any
 import typer
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.types import Command
+from pydantic import ValidationError
 
 from orchestra.graph import build_run_graph, latest_results
 from orchestra.runners.base import BaseRunner
@@ -258,6 +260,14 @@ def run(
         Path | None,
         typer.Option("--runs-root", help="Where worktrees and artifacts go (default ./runs)."),
     ] = None,
+    run_id_opt: Annotated[
+        str | None,
+        typer.Option("--run-id", help="Caller-chosen run id (the web UI pre-generates one)."),
+    ] = None,
+    agent_specs: Annotated[
+        Path | None,
+        typer.Option("--agent-specs", help="JSON file: {role: {vendor, model, effort, sandbox}}."),
+    ] = None,
 ) -> None:
     """Start a run from a goal or a list of work items."""
     if not goal and not items:
@@ -271,7 +281,20 @@ def run(
     if not repo.exists():
         raise typer.BadParameter(f"no such repository: {repo}")
 
-    run_id = f"r-{uuid.uuid4().hex[:8]}"
+    specs = DEFAULT_AGENT_SPECS
+    if agent_specs is not None:
+        if not agent_specs.exists():
+            raise typer.BadParameter(f"no such agent-specs file: {agent_specs}")
+        # Merged over the defaults, not replacing them: the launch form staffs the roles
+        # a human chose to change, and an unstaffed role must still have a runner.
+        specs = {**DEFAULT_AGENT_SPECS, **json.loads(agent_specs.read_text(encoding="utf-8"))}
+        for role, spec in specs.items():
+            try:
+                AgentSpec(**spec)  # fail here, not five minutes into a run
+            except ValidationError as exc:
+                raise typer.BadParameter(f"agent-specs[{role}] is unusable: {exc}") from None
+
+    run_id = run_id_opt or f"r-{uuid.uuid4().hex[:8]}"
     state: dict[str, Any] = {
         "run_id": run_id,
         "start_at": "goal" if goal else "items",
@@ -279,7 +302,7 @@ def run(
         "target_repo": str(repo.resolve()),
         "base_ref": base_ref,
         "runs_root": str((runs_root or Path.cwd() / "runs").resolve()),
-        "agent_specs": DEFAULT_AGENT_SPECS,
+        "agent_specs": specs,
         "prompt_overrides": {},
         "gates": _parse_gates(gates),
         "max_iterations": max_iterations,
@@ -414,6 +437,27 @@ def resume(
             # Inside the context manager: `_render_pass` raises typer.Exit on a failed
             # item, and `finally` still clears the marker.
             _render_pass(run_id, result)
+
+
+@app.command()
+def serve(
+    host: Annotated[str, typer.Option("--host")] = "127.0.0.1",
+    port: Annotated[int, typer.Option("--port")] = 8321,
+    runs_root: Annotated[
+        Path | None,
+        typer.Option("--runs-root", help="The runs directory to observe (default ./runs)."),
+    ] = None,
+) -> None:
+    """Serve the web UI. Observes runs; closing it never kills one."""
+    # Imported here so every other command keeps working if the server extras break.
+    import uvicorn
+
+    from orchestra.server import create_app
+
+    root = (runs_root or Path.cwd() / "runs").resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    typer.echo(f"orchestra UI on http://{host}:{port}  (runs root: {root})")
+    uvicorn.run(create_app(runs_root=root, db_path=_db_path()), host=host, port=port)
 
 
 if __name__ == "__main__":  # pragma: no cover

@@ -387,3 +387,66 @@ def test_pid_alive():
 
     assert pid_alive(os.getpid())
     assert not pid_alive(2**22 + 12345)  # far above any default pid_max
+
+
+# ---------------------------------------------------------------------------
+# options the web UI drives
+# ---------------------------------------------------------------------------
+
+
+def test_run_accepts_run_id_and_agent_specs(repo, tmp_path, db, stub, items_file):
+    """--run-id makes the id caller-chosen (the server pre-generates it); --agent-specs
+    staffs roles from a JSON file (the server writes it from the launch form)."""
+    import json
+
+    stub.responses.extend(ROUND)
+    specs_file = tmp_path / "specs.json"
+    # Deliberately partial: the two roles a human restaffed. The rest keep the defaults,
+    # which the stubbed RUNNER_FACTORY serves anyway.
+    specs_file.write_text(json.dumps({r: {"vendor": "stub"} for r in ("investigate", "implement")}))
+    result = _start(
+        repo,
+        tmp_path,
+        items_file,
+        "--run-id",
+        "r-fixed001",
+        "--agent-specs",
+        str(specs_file),
+        "--gates",
+        "",
+    )
+    assert result.exit_code == 0, result.output
+    assert "r-fixed001" in result.output
+
+
+def test_partial_agent_specs_keep_the_defaults_for_every_other_role(tmp_path, db):
+    import json
+
+    specs_file = tmp_path / "specs.json"
+    specs_file.write_text(json.dumps({"investigate": {"vendor": "codex"}}))
+    from orchestra.schemas import DEFAULT_AGENT_SPECS
+
+    merged = {**DEFAULT_AGENT_SPECS, **json.loads(specs_file.read_text())}
+    assert set(merged) == set(DEFAULT_AGENT_SPECS)
+    assert merged["investigate"] == {"vendor": "codex"}
+
+
+def test_run_rejects_an_unusable_agent_specs_file(repo, tmp_path, db, stub, items_file):
+    import json
+
+    specs_file = tmp_path / "specs.json"
+    specs_file.write_text(json.dumps({"investigate": {"vendor": "not-a-vendor"}}))
+    result = _start(repo, tmp_path, items_file, "--agent-specs", str(specs_file))
+    assert result.exit_code != 0
+    assert "investigate" in result.output
+
+
+def test_run_rejects_a_missing_agent_specs_file(repo, tmp_path, db, stub, items_file):
+    result = _start(repo, tmp_path, items_file, "--agent-specs", str(tmp_path / "nope.json"))
+    assert result.exit_code != 0
+    assert "agent-specs" in result.output
+
+
+def test_serve_is_a_command():
+    output = _ok(_invoke("--help"))
+    assert re.search(r"\bserve\b", output)
