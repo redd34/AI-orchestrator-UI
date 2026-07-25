@@ -181,7 +181,22 @@ def build_work_item_graph(
             override=state.get("prompt_overrides", {}).get(role),
         )
         cwd = Path(state.get("worktree_path") or state["target_repo"])
-        return factory(spec).run(spec, bundle, cwd, expect_json=expect_json)
+        log_prefix = _item_dir(state) / "logs" / f"{role}.v{iteration}"
+        return factory(spec).run(
+            spec,
+            bundle,
+            cwd,
+            expect_json=expect_json,
+            log_prefix=log_prefix,
+            meta={
+                "role": role,
+                "iteration": iteration,
+                "vendor": spec.vendor,
+                "model": spec.model,
+                "effort": spec.effort,
+                "sandbox": spec.sandbox,
+            },
+        )
 
     def _write_report(state: WorkItemState, name: str, result: RunnerResult) -> None:
         """Persist a producer's stdout as its artifact.

@@ -56,7 +56,9 @@ class ScriptedRunner(BaseRunner):
     def build_argv(self, spec, bundle, cwd, tmpdir):
         raise RunnerError("ScriptedRunner does not spawn processes")
 
-    def run(self, spec, bundle, cwd, *, expect_json=True) -> RunnerResult:
+    def run(
+        self, spec, bundle, cwd, *, expect_json=True, log_prefix=None, meta=None
+    ) -> RunnerResult:
         if not self.results:
             raise RunnerError("ScriptedRunner exhausted — the graph looped further than scripted")
         self.calls.append(RecordedCall(spec=spec, bundle=bundle, cwd=Path(cwd)))
@@ -277,7 +279,9 @@ def test_rejected_implementation_loops_then_converges(repo, tmp_path):
 class WritingRunner(ScriptedRunner):
     """Leaves an uncommitted file in the worktree when asked to implement."""
 
-    def run(self, spec, bundle, cwd, *, expect_json=True) -> RunnerResult:
+    def run(
+        self, spec, bundle, cwd, *, expect_json=True, log_prefix=None, meta=None
+    ) -> RunnerResult:
         if _ROLE_MARKERS["implement"] in bundle.user:
             Path(cwd, "new_file.py").write_text("print('x')\n")
         return super().run(spec, bundle, cwd, expect_json=expect_json)
@@ -609,7 +613,7 @@ def test_producers_are_not_asked_for_json(repo, tmp_path):
     seen = []
 
     class Recorder(ScriptedRunner):
-        def run(self, spec, bundle, cwd, *, expect_json=True):
+        def run(self, spec, bundle, cwd, *, expect_json=True, log_prefix=None, meta=None):
             seen.append(expect_json)
             return super().run(spec, bundle, cwd, expect_json=expect_json)
 

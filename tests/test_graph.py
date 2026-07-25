@@ -65,13 +65,17 @@ class FailingRunner(BaseRunner):
     def build_argv(self, spec, bundle, cwd, tmpdir):
         raise RunnerError("FailingRunner does not spawn processes")
 
-    def run(self, spec, bundle, cwd, *, expect_json=True) -> RunnerResult:
+    def run(
+        self, spec, bundle, cwd, *, expect_json=True, log_prefix=None, meta=None
+    ) -> RunnerResult:
         self.calls.append(RecordedCall(spec=spec, bundle=bundle, cwd=Path(cwd)))
         return RunnerResult(ok=False, raw_stdout="", error=self.error, exit_code=1)
 
 
 class ExplodingRunner(FailingRunner):
-    def run(self, spec, bundle, cwd, *, expect_json=True) -> RunnerResult:
+    def run(
+        self, spec, bundle, cwd, *, expect_json=True, log_prefix=None, meta=None
+    ) -> RunnerResult:
         raise OSError("the CLI died mid-call")
 
 
@@ -491,7 +495,9 @@ class PickyRunner(StubRunner):
         super().__init__(responses=responses)
         self.boom = boom
 
-    def run(self, spec, bundle, cwd, *, expect_json=True) -> RunnerResult:
+    def run(
+        self, spec, bundle, cwd, *, expect_json=True, log_prefix=None, meta=None
+    ) -> RunnerResult:
         if f"Work item: {self.boom}" in bundle.user:
             raise OSError("the CLI died")
         return super().run(spec, bundle, cwd, expect_json=expect_json)

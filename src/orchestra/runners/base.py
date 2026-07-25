@@ -13,9 +13,11 @@ from __future__ import annotations
 import json
 import subprocess
 import tempfile
+import threading
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import ClassVar
 
@@ -127,32 +129,37 @@ class BaseRunner(ABC):
         cwd: Path,
         *,
         expect_json: bool = True,
+        log_prefix: Path | None = None,
+        meta: dict | None = None,
     ) -> RunnerResult:
         timeout = spec.timeout_s or EFFORT_TIMEOUTS.get(spec.effort, 600)
         started = time.monotonic()
 
         with tempfile.TemporaryDirectory(prefix="orchestra-") as td:
             argv = self.build_argv(spec, bundle, Path(cwd), Path(td))
+
+            # NOT with_suffix(): "investigate.v1".with_suffix(".log") is "investigate.log",
+            # which silently collides every iteration into one file.
+            log_path = Path(str(log_prefix) + ".log") if log_prefix else None
+            meta_path = Path(str(log_prefix) + ".meta.json") if log_prefix else None
+            if log_prefix is not None:
+                log_prefix.parent.mkdir(parents=True, exist_ok=True)
+                Path(str(log_prefix) + ".prompt.md").write_text(
+                    f"# System\n\n{bundle.system}\n\n# User\n\n{bundle.user}\n",
+                    encoding="utf-8",
+                )
+
             try:
-                proc = subprocess.run(
+                proc = subprocess.Popen(
                     argv,
                     cwd=str(cwd),
-                    capture_output=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
                     text=True,
-                    timeout=timeout,
                     # Required: `codex exec` reads stdin even when the prompt is
                     # positional, and blocks forever if stdin is neither a TTY nor
                     # closed. Symptom is zero bytes of output and zero CPU.
                     stdin=subprocess.DEVNULL,
-                    check=False,
-                )
-            except subprocess.TimeoutExpired:
-                return RunnerResult(
-                    ok=False,
-                    raw_stdout="",
-                    error=f"timeout after {timeout}s",
-                    duration_s=time.monotonic() - started,
-                    exit_code=-1,
                 )
             except FileNotFoundError as exc:
                 return RunnerResult(
@@ -162,31 +169,98 @@ class BaseRunner(ABC):
                     duration_s=time.monotonic() - started,
                     exit_code=-1,
                 )
+            except OSError as exc:
+                return RunnerResult(
+                    ok=False,
+                    raw_stdout="",
+                    error=f"could not spawn {argv[0]!r}: {exc}",
+                    duration_s=time.monotonic() - started,
+                    exit_code=-1,
+                )
+
+            # Written twice: now (so a viewer can show "running", and knows which pid
+            # to kill) and again on exit with the outcome.
+            meta_out: dict = {
+                **(meta or {}),
+                "pid": proc.pid,
+                "argv": argv,
+                "started_at": datetime.now(UTC).isoformat(),
+                "finished_at": None,
+                "exit_code": None,
+            }
+            if meta_path is not None:
+                meta_path.write_text(json.dumps(meta_out, indent=2), encoding="utf-8")
+
+            timed_out = threading.Event()
+
+            def _kill() -> None:
+                timed_out.set()
+                proc.kill()
+
+            watchdog = threading.Timer(timeout, _kill)
+            watchdog.start()
+
+            stderr_lines: list[str] = []
+            drain = threading.Thread(target=lambda: stderr_lines.extend(proc.stderr), daemon=True)
+            drain.start()
+
+            chunks: list[str] = []
+            # buffering=1 = line-buffered: a tail must see output within a second
+            # of the agent producing it.
+            log_file = log_path.open("w", buffering=1, encoding="utf-8") if log_path else None
+            try:
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    chunks.append(line)
+                    if log_file:
+                        log_file.write(line)
+            finally:
+                proc.stdout.close()
+                exit_code = proc.wait()
+                watchdog.cancel()
+                drain.join(timeout=5)
+                if log_file:
+                    for line in stderr_lines:
+                        log_file.write(f"[stderr] {line}")
+                    log_file.close()
+
+            if meta_path is not None:
+                meta_out["finished_at"] = datetime.now(UTC).isoformat()
+                meta_out["exit_code"] = exit_code
+                meta_path.write_text(json.dumps(meta_out, indent=2), encoding="utf-8")
 
         elapsed = time.monotonic() - started
+        stdout = "".join(chunks)
+        stderr = "".join(stderr_lines)
 
-        if proc.returncode != 0:
+        if timed_out.is_set():
             return RunnerResult(
                 ok=False,
-                raw_stdout=proc.stdout,
-                error=f"exit {proc.returncode}: {proc.stderr[-2000:].strip()}",
+                raw_stdout=stdout,
+                error=f"timeout after {timeout}s",
                 duration_s=elapsed,
-                exit_code=proc.returncode,
+                exit_code=-1,
             )
-
+        if exit_code != 0:
+            return RunnerResult(
+                ok=False,
+                raw_stdout=stdout,
+                error=f"exit {exit_code}: {stderr[-2000:].strip()}",
+                duration_s=elapsed,
+                exit_code=exit_code,
+            )
         if not expect_json:
-            return RunnerResult(ok=True, raw_stdout=proc.stdout, duration_s=elapsed)
+            return RunnerResult(ok=True, raw_stdout=stdout, duration_s=elapsed)
 
-        parsed = extract_json(proc.stdout)
+        parsed = extract_json(stdout)
         if parsed is None:
             return RunnerResult(
                 ok=False,
-                raw_stdout=proc.stdout,
+                raw_stdout=stdout,
                 error="failed to parse a JSON object from agent stdout",
                 duration_s=elapsed,
             )
-
-        return RunnerResult(ok=True, raw_stdout=proc.stdout, parsed=parsed, duration_s=elapsed)
+        return RunnerResult(ok=True, raw_stdout=stdout, parsed=parsed, duration_s=elapsed)
 
 
 class StubRunner(BaseRunner):
@@ -213,6 +287,8 @@ class StubRunner(BaseRunner):
         cwd: Path,
         *,
         expect_json: bool = True,
+        log_prefix: Path | None = None,
+        meta: dict | None = None,
     ) -> RunnerResult:
         if self.call_count >= len(self.responses):
             raise RunnerError(
