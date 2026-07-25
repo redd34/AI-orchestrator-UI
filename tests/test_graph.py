@@ -560,3 +560,35 @@ def test_no_store_means_no_registry_file(repo, tmp_path):
     graph, _, _ = _build(ROUND)
     graph.invoke(_state(repo, tmp_path), _cfg("run-nostore"))
     assert not (tmp_path / "registry.db").exists()
+
+
+def test_goal_run_does_not_redecompose_on_resume(repo, tmp_path):
+    """A second parent pass on a goal run must not call the master again (audit bug 1).
+
+    The stub is scripted with a *second* decomposition so the buggy path records a real
+    master call rather than dying on an exhausted stub — the assertion has to see the
+    bug, not an exception that would also fire for unrelated reasons.
+    """
+    decompose = {"items": [{"item_id": "i1", "title": "T", "description": "d"}]}
+    stub = StubRunner([decompose, REPORT, APPROVE, decompose])
+    graph = build_run_graph(checkpointer=InMemorySaver(), runner_factory=lambda spec: stub)
+    state = {
+        "run_id": "r-goal",
+        "start_at": "goal",
+        "goal": "do the thing",
+        "target_repo": str(repo),
+        "base_ref": "main",
+        "runs_root": str(tmp_path / "runs"),
+        "agent_specs": STUB_SPECS,
+        "gates": ["investigation"],  # the child pauses; no more stub responses consumed
+        "max_iterations": 3,
+    }
+    cfg = {"configurable": {"thread_id": "r-goal"}}
+    graph.invoke(state, cfg)
+    assert stub.call_count == 3  # decompose, investigate, investigation_review
+
+    # Second parent pass (what `orchestra resume` does). Must NOT re-decompose.
+    graph.invoke({"resume_decisions": {"i1": {"decision": "abort"}}}, cfg)
+    master_calls = [c for c in stub.calls if MASTER_INSTRUCTION in c.bundle.user]
+    assert len(master_calls) == 1
+    assert stub.call_count == 3  # the abort consumes nothing

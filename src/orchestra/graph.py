@@ -400,6 +400,11 @@ def build_run_graph(
     # ---- routers -------------------------------------------------------
 
     def route_entry(state: RunState) -> Literal["master_decompose", "load_items"]:
+        # Once items exist, never decompose again: a resume pass re-enters here, and a
+        # second decomposition is a paid call that replaces the queue and orphans any
+        # paused child (2026-07-25 audit, bug 1).
+        if state.get("items"):
+            return "load_items"
         return "master_decompose" if state.get("start_at") == "goal" else "load_items"
 
     def route_after_items(state: RunState) -> Literal["approve_items", "spawn_children"]:
