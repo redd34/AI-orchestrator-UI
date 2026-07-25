@@ -831,3 +831,83 @@ def test_the_lock_is_released_when_a_pass_finishes(repo, tmp_path, db, stub, ite
     with lock.open("a+") as handle:
         fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)  # would raise if still held
         fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+# ---------------------------------------------------------------------------
+# config files
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def project_config(tmp_path, monkeypatch):
+    """A config file the CLI will find, with HOME pointed somewhere harmless."""
+    fake_home = tmp_path / "home"
+    (fake_home / ".orchestra").mkdir(parents=True)
+    monkeypatch.setattr("pathlib.Path.home", lambda: fake_home)
+    monkeypatch.chdir(tmp_path)
+    return tmp_path / "orchestra.toml"
+
+
+def test_config_supplies_defaults_when_no_flag_is_given(
+    repo, tmp_path, db, stub, items_file, project_config
+):
+    project_config.write_text(
+        f'[defaults]\nmax_iterations = 9\ngates = []\nruns_root = "{tmp_path / "from-config"}"\n'
+    )
+    stub.responses.extend(ROUND)
+    result = _invoke("run", "--repo", str(repo), "--items", str(items_file))
+    assert result.exit_code == 0, result.output
+    assert (tmp_path / "from-config").is_dir(), "runs_root from the config was ignored"
+
+
+def test_a_flag_still_beats_the_config(repo, tmp_path, db, stub, items_file, project_config):
+    project_config.write_text(f'[defaults]\nruns_root = "{tmp_path / "from-config"}"\n')
+    stub.responses.extend(ROUND)
+    result = _invoke(
+        "run",
+        "--repo",
+        str(repo),
+        "--items",
+        str(items_file),
+        "--runs-root",
+        str(tmp_path / "from-flag"),
+        "--gates",
+        "",
+    )
+    assert result.exit_code == 0, result.output
+    assert (tmp_path / "from-flag").is_dir()
+    assert not (tmp_path / "from-config").exists()
+
+
+def test_config_staffs_roles_and_the_flag_file_wins_per_role(
+    repo, tmp_path, db, stub, items_file, project_config
+):
+    """Layering is per role, so restaffing one from a file keeps the config's others."""
+    project_config.write_text(
+        '[agent_specs.investigate]\nvendor = "stub"\neffort = "low"\n'
+        '[agent_specs.implement]\nvendor = "stub"\neffort = "max"\n'
+    )
+    stub.responses.extend(ROUND)
+    result = _start(repo, tmp_path, items_file, "--gates", "")
+    assert result.exit_code == 0, result.output
+    efforts = {role_of_spec: c.spec.effort for role_of_spec, c in enumerate(stub.calls)}
+    assert "low" in efforts.values() and "max" in efforts.values()
+
+
+def test_config_prompt_overrides_reach_the_agent(
+    repo, tmp_path, db, stub, items_file, project_config
+):
+    project_config.write_text('[prompt_overrides]\ninvestigate = "ZEBRA-MARKER"\n')
+    stub.responses.extend(ROUND)
+    result = _start(repo, tmp_path, items_file, "--gates", "")
+    assert result.exit_code == 0, result.output
+    assert any("ZEBRA-MARKER" in c.bundle.system for c in stub.calls)
+
+
+def test_a_broken_config_is_a_bad_parameter_not_a_traceback(
+    repo, tmp_path, db, stub, items_file, project_config
+):
+    project_config.write_text("[defaults]\nmax_iteration = 5\n")
+    result = _invoke("run", "--repo", str(repo), "--items", str(items_file))
+    assert result.exit_code != 0
+    assert "max_iteration" in result.output

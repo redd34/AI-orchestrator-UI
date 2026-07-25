@@ -34,6 +34,7 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.types import Command
 from pydantic import ValidationError
 
+from orchestra.config import ConfigError, load_config, pick
 from orchestra.graph import build_run_graph, latest_results
 from orchestra.runners.base import BaseRunner
 from orchestra.schemas import (
@@ -61,6 +62,20 @@ RUNNER_FACTORY: Callable[[AgentSpec], BaseRunner] | None = None
 # than silently approving something. `edit` is deliberately absent: editing the item list
 # needs a new list, which only Studio can supply.
 DECISIONS = ("approve", "abort", "accept", "more", "retry", "skip")
+
+CONFIG_OPTION = typer.Option(
+    "--config",
+    help="TOML config file. Default: ./orchestra.toml, then ~/.orchestra/config.toml.",
+)
+
+
+def _load_config(explicit: Path | None) -> dict:
+    """Config is a convenience, but a *broken* config is not — surface it as a bad
+    parameter rather than silently running with defaults the user did not choose."""
+    try:
+        return load_config(explicit=explicit)
+    except ConfigError as exc:
+        raise typer.BadParameter(str(exc)) from None
 
 
 # ---------------------------------------------------------------------------
@@ -289,21 +304,23 @@ def run(
         ),
     ] = None,
     base_ref: Annotated[
-        str, typer.Option("--base-ref", help="Ref each worktree branches from.")
-    ] = "main",
+        str | None, typer.Option("--base-ref", help="Ref each worktree branches from.")
+    ] = None,
     max_iterations: Annotated[
-        int, typer.Option("--max-iterations", help="Review rounds per loop before pausing.")
-    ] = DEFAULT_MAX_ITERATIONS,
+        int | None,
+        typer.Option("--max-iterations", help="Review rounds per loop before pausing."),
+    ] = None,
     max_parallel: Annotated[
-        int, typer.Option("--max-parallel", help="Accepted, not yet honoured: items are serial.")
-    ] = DEFAULT_MAX_PARALLEL,
+        int | None,
+        typer.Option("--max-parallel", help="Accepted, not yet honoured: items are serial."),
+    ] = None,
     gates: Annotated[
-        str,
+        str | None,
         typer.Option(
             "--gates",
             help="Comma-separated human gates: items, investigation, final. Empty for none.",
         ),
-    ] = ",".join(DEFAULT_GATES),
+    ] = None,
     runs_root: Annotated[
         Path | None,
         typer.Option("--runs-root", help="Where worktrees and artifacts go (default ./runs)."),
@@ -323,8 +340,20 @@ def run(
             help='JSON file: {role: "extra prompt text"}, appended to that role\'s system prompt.',
         ),
     ] = None,
+    config_file: Annotated[Path | None, CONFIG_OPTION] = None,
 ) -> None:
     """Start a run from a goal or a list of work items."""
+    config = _load_config(config_file)
+    base_ref = pick(config, "defaults", "base_ref", base_ref, "main")
+    max_iterations = pick(
+        config, "defaults", "max_iterations", max_iterations, DEFAULT_MAX_ITERATIONS
+    )
+    max_parallel = pick(config, "defaults", "max_parallel", max_parallel, DEFAULT_MAX_PARALLEL)
+    # `--gates ""` is meaningful (no gates at all), so the flag is parsed before `pick`
+    # sees it: an empty *list* is a real answer, an absent flag is not.
+    parsed_gates = None if gates is None else _parse_gates(gates)
+    parsed_gates = pick(config, "defaults", "gates", parsed_gates, list(DEFAULT_GATES))
+    runs_root = pick(config, "defaults", "runs_root", runs_root, None)
     if not goal and not items:
         raise typer.BadParameter("provide either --goal or --items")
     if goal and items:
@@ -336,20 +365,21 @@ def run(
     if not repo.exists():
         raise typer.BadParameter(f"no such repository: {repo}")
 
-    specs = DEFAULT_AGENT_SPECS
+    # Layered, each winning over the last: built-in defaults, the config file, the flag.
+    specs = {**DEFAULT_AGENT_SPECS, **(config.get("agent_specs") or {})}
     if agent_specs is not None:
         if not agent_specs.exists():
             raise typer.BadParameter(f"no such agent-specs file: {agent_specs}")
         # Merged over the defaults, not replacing them: the launch form staffs the roles
         # a human chose to change, and an unstaffed role must still have a runner.
-        specs = {**DEFAULT_AGENT_SPECS, **json.loads(agent_specs.read_text(encoding="utf-8"))}
+        specs = {**specs, **json.loads(agent_specs.read_text(encoding="utf-8"))}
         for role, spec in specs.items():
             try:
                 AgentSpec(**spec)  # fail here, not five minutes into a run
             except ValidationError as exc:
                 raise typer.BadParameter(f"agent-specs[{role}] is unusable: {exc}") from None
 
-    overrides: dict[str, str] = {}
+    overrides: dict[str, str] = dict(config.get("prompt_overrides") or {})
     if prompt_overrides is not None:
         if not prompt_overrides.exists():
             raise typer.BadParameter(f"no such prompt-overrides file: {prompt_overrides}")
@@ -362,7 +392,7 @@ def run(
             raise typer.BadParameter(
                 f"prompt-overrides must be a flat JSON object of role -> text: {prompt_overrides}"
             )
-        overrides = raw
+        overrides = {**overrides, **raw}
 
     run_id = run_id_opt or f"r-{uuid.uuid4().hex[:8]}"
     state: dict[str, Any] = {
@@ -371,10 +401,10 @@ def run(
         "goal": goal,
         "target_repo": str(repo.resolve()),
         "base_ref": base_ref,
-        "runs_root": str((runs_root or Path.cwd() / "runs").resolve()),
+        "runs_root": str((Path(runs_root) if runs_root else Path.cwd() / "runs").resolve()),
         "agent_specs": specs,
         "prompt_overrides": overrides,
-        "gates": _parse_gates(gates),
+        "gates": list(parsed_gates),
         "max_iterations": max_iterations,
         "max_parallel": max_parallel,
     }
@@ -764,20 +794,25 @@ def rm(
 
 @app.command()
 def serve(
-    host: Annotated[str, typer.Option("--host")] = "127.0.0.1",
-    port: Annotated[int, typer.Option("--port")] = 8321,
+    host: Annotated[str | None, typer.Option("--host")] = None,
+    port: Annotated[int | None, typer.Option("--port")] = None,
     runs_root: Annotated[
         Path | None,
         typer.Option("--runs-root", help="The runs directory to observe (default ./runs)."),
     ] = None,
+    config_file: Annotated[Path | None, CONFIG_OPTION] = None,
 ) -> None:
     """Serve the web UI. Observes runs; closing it never kills one."""
+    config = _load_config(config_file)
+    host = pick(config, "server", "host", host, "127.0.0.1")
+    port = pick(config, "server", "port", port, 8321)
+    runs_root = pick(config, "server", "runs_root", runs_root, None)
     # Imported here so every other command keeps working if the server extras break.
     import uvicorn
 
     from orchestra.server import create_app
 
-    root = (runs_root or Path.cwd() / "runs").resolve()
+    root = (Path(runs_root) if runs_root else Path.cwd() / "runs").resolve()
     root.mkdir(parents=True, exist_ok=True)
     typer.echo(f"orchestra UI on http://{host}:{port}  (runs root: {root})")
     uvicorn.run(create_app(runs_root=root, db_path=_db_path()), host=host, port=port)
