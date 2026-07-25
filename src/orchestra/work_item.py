@@ -348,7 +348,7 @@ def build_work_item_graph(
             "implement",
             iteration=it,
             out_name=f"implementation.v{it}.md",
-            inv_iteration=state["investigation_iteration"],
+            inv_iteration=state.get("investigation_iteration") or 0,
             impl_iteration=it,
             expect_json=False,
         )
@@ -374,7 +374,7 @@ def build_work_item_graph(
             "code_review",
             iteration=it,
             out_name=name,
-            inv_iteration=state["investigation_iteration"],
+            inv_iteration=state.get("investigation_iteration") or 0,
             impl_iteration=it,
         )
         verdict = _verdict_of(result)
@@ -633,6 +633,9 @@ def build_work_item_graph(
             if not state.get("implementation_iteration") or not state.get("last_verdict"):
                 return "implement"
             return after_code_review(state)
+        if state["item"].get("skip_investigation") and not state.get("investigation_iteration"):
+            # phase is still "investigation" on a fresh thread; implement() sets it.
+            return "implement"
         if not state.get("investigation_iteration") or not state.get("last_verdict"):
             return "investigate"
         return after_investigation_review(state)

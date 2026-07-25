@@ -21,6 +21,8 @@ Work item: {{ item.title }}
 {% for a in item.acceptance %}- {{ a }}
 {% endfor %}{% endif %}
 Approved investigation (implement this): {{ paths.investigation }}
+If no investigation file exists at that path, this item skipped investigation: plan directly
+from the item's description and acceptance criteria above, and keep the change minimal.
 Worktree (edit files here): {{ worktree }}
 Iteration: {{ iteration }}
 

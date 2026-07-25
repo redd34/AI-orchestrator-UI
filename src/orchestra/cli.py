@@ -230,7 +230,13 @@ def run(
     ] = None,
     items: Annotated[
         Path | None,
-        typer.Option("--items", help="Markdown bullet list of work items (WORK_ITEMS.md style)."),
+        typer.Option(
+            "--items",
+            help=(
+                "Work items: a WORK_ITEMS.md-style bullet list, or a .json array of "
+                "{item_id, title, description, acceptance, skip_investigation}."
+            ),
+        ),
     ] = None,
     base_ref: Annotated[
         str, typer.Option("--base-ref", help="Ref each worktree branches from.")

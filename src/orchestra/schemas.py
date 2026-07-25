@@ -103,6 +103,9 @@ class WorkItem(BaseModel):
     title: str
     description: str
     acceptance: list[str] = Field(default_factory=list)
+    # Easy tasks: run implement ⇄ code_review only. The investigation gate never fires
+    # for such an item because the investigation loop never runs.
+    skip_investigation: bool = False
 
 
 class RunnerResult(BaseModel):

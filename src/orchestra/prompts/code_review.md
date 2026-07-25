@@ -30,6 +30,8 @@ costs a full implementation pass.
 # Task
 Diff under review: {{ paths.diff }}
 Investigation that motivated it: {{ paths.investigation }}
+If no investigation file exists at that path, this item skipped investigation: review the
+diff against the item's description and acceptance criteria alone.
 Worktree (read the surrounding code here): {{ worktree }}
 Iteration: {{ iteration }}
 

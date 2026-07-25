@@ -592,3 +592,42 @@ def test_goal_run_does_not_redecompose_on_resume(repo, tmp_path):
     master_calls = [c for c in stub.calls if MASTER_INSTRUCTION in c.bundle.user]
     assert len(master_calls) == 1
     assert stub.call_count == 3  # the abort consumes nothing
+
+
+def test_normalize_items_carries_skip_flag():
+    from orchestra.graph import normalize_items
+
+    items = normalize_items(
+        [
+            {"title": "hard thing"},
+            {"title": "easy thing", "skip_investigation": True},
+        ]
+    )
+    assert items[0]["skip_investigation"] is False
+    assert items[1]["skip_investigation"] is True
+
+
+def test_load_items_accepts_json_file(tmp_path, repo):
+    import json
+
+    items_file = tmp_path / "items.json"
+    items_file.write_text(
+        json.dumps([{"item_id": "e1", "title": "easy", "skip_investigation": True}])
+    )
+    stub = StubRunner([REPORT, APPROVE])  # implement + code_review only
+    graph = build_run_graph(checkpointer=InMemorySaver(), runner_factory=lambda spec: stub)
+    state = {
+        "run_id": "r-json",
+        "start_at": "items",
+        "items_file": str(items_file),
+        "target_repo": str(repo),
+        "base_ref": "main",
+        "runs_root": str(tmp_path / "runs"),
+        "agent_specs": STUB_SPECS,
+        "gates": [],
+        "max_iterations": 3,
+    }
+    result = graph.invoke(state, {"configurable": {"thread_id": "r-json"}})
+    rows = latest_results(result)
+    assert rows[0]["status"] == "done"
+    assert stub.call_count == 2  # investigate/investigation_review never ran

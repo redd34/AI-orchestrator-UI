@@ -57,3 +57,13 @@ def test_only_the_implement_role_gets_write_access_by_default():
             assert spec.sandbox == "workspace-write"
         else:
             assert spec.sandbox == "read-only", f"{role} should not have write access"
+
+
+def test_work_item_skip_investigation_defaults_false():
+    from orchestra.schemas import WorkItem
+
+    item = WorkItem(item_id="i", title="t", description="d")
+    assert item.skip_investigation is False
+    assert WorkItem(
+        item_id="i", title="t", description="d", skip_investigation=True
+    ).skip_investigation

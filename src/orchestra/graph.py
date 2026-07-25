@@ -31,6 +31,7 @@ a `failed` row so the items behind it in the queue still get their turn; only a
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 from collections.abc import Callable
@@ -137,6 +138,7 @@ def normalize_items(raw: Any) -> list[dict]:
                 title=title,
                 description=str(entry.get("description") or title),
                 acceptance=[str(a) for a in (acceptance or []) if str(a).strip()],
+                skip_investigation=bool(entry.get("skip_investigation")),
             ).model_dump()
         )
     return items
@@ -258,7 +260,13 @@ def build_run_graph(
     def load_items(state: RunState) -> dict:
         raw = state.get("items")
         if not raw and state.get("items_file"):
-            raw = parse_items_file(state["items_file"])
+            path = Path(state["items_file"])
+            if path.suffix == ".json":
+                # The web UI writes items as JSON: markdown bullets cannot carry
+                # per-item flags like skip_investigation.
+                raw = json.loads(path.read_text(encoding="utf-8"))
+            else:
+                raw = parse_items_file(path)
         items = normalize_items(raw)
         _record_run(state, "running")
         if not items:

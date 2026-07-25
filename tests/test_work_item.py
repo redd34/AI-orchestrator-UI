@@ -730,3 +730,31 @@ def test_reinvoking_a_killed_thread_returns_to_the_pause(repo, tmp_path):
     result = graph.invoke(state, cfg)  # what a parent pass does to a non-paused child
     assert result["__interrupt__"][0].value["kind"] == "killed"
     assert stub.call_count == 1, "the killed stage must not be replayed silently"
+
+
+def test_skip_investigation_goes_straight_to_implement(repo, tmp_path):
+    graph, _ = _graph([REPORT, APPROVE])  # implement, code_review — nothing else
+    state = _state(repo, tmp_path)
+    state["item"]["skip_investigation"] = True
+    cfg = {"configurable": {"thread_id": "t-skipinv"}}
+    graph.invoke(state, cfg)
+    values = graph.get_state(cfg).values
+    assert values["status"] == "done"
+    assert values.get("investigation_iteration", 0) == 0
+    assert values["implementation_iteration"] == 1
+
+
+def test_skip_investigation_rerun_does_not_restart_implementation(repo, tmp_path):
+    """L2: re-invoking a skipping item mid-implementation must not send it back to v1."""
+    graph, stub = _graph([REPORT, REJECT, REPORT, APPROVE])
+    state = _state(repo, tmp_path, max_iterations=1)
+    state["item"]["skip_investigation"] = True
+    cfg = {"configurable": {"thread_id": "t-skipinv-rerun"}}
+    graph.invoke(state, cfg)  # implement v1, rejected, iterations spent → pause
+    pending = graph.get_state(cfg).tasks[0].interrupts[0].value
+    assert pending["kind"] == "loop_exhausted"
+
+    graph.invoke(state, cfg)  # a parent pass re-invoking from START
+    values = graph.get_state(cfg).values
+    assert values["implementation_iteration"] == 1, "the implementation was replayed"
+    assert stub.call_count == 2
