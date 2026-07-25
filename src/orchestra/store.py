@@ -130,6 +130,23 @@ class Store:
             rows = conn.execute("SELECT * FROM runs ORDER BY created_at DESC").fetchall()
         return [self._decode(r, _JSON_RUN_FIELDS) for r in rows]
 
+    def delete_run(self, run_id: str) -> int:
+        """Drop a run and every work item under it, returning how many item rows went.
+
+        The only destructive operation in an otherwise upsert-only module, and it exists
+        because the registry is a projection: `orchestra rm` deletes the worktrees, the
+        artifacts and the checkpointer threads, and a projection row outliving all three
+        would show a run that no longer exists anywhere.
+
+        Both statements share one transaction, so a run row can never survive its items
+        or the reverse. Items first: an orphan row keyed on a missing run is invisible to
+        `list_runs`, so it would never be cleaned up on a retry.
+        """
+        with self._connect() as conn:
+            items = conn.execute("DELETE FROM work_items WHERE run_id=?", (run_id,)).rowcount
+            conn.execute("DELETE FROM runs WHERE run_id=?", (run_id,))
+        return items
+
     def list_items(self, run_id: str) -> list[dict[str, Any]]:
         with self._connect() as conn:
             rows = conn.execute(

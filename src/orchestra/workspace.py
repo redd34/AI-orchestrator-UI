@@ -94,3 +94,75 @@ def remove_worktree(wt: Worktree, repo: Path) -> None:
     if wt.path.exists():
         _git(repo, "worktree", "remove", "--force", str(wt.path))
     _git(repo, "worktree", "prune")
+
+
+def reset_worktree(wt: Worktree, base_ref: str) -> None:
+    """Throw away everything the agent did to the code, back to `base_ref`.
+
+    `-fd` and deliberately not `-fdx`: `-x` also removes ignored files, which in a worktree
+    branched from a real repository means the `.env`, the virtualenv and the build cache a
+    human may well still want. Discarding the agent's work should not cost the user theirs.
+
+    Idempotent — a second call on an already-reset worktree is a no-op, which matters
+    because `orchestra reset` is the command people run twice when unsure it took.
+    """
+    _git(wt.path, "reset", "--hard", base_ref)
+    _git(wt.path, "clean", "-fd")
+
+
+def purge_item(
+    runs_root: Path,
+    run_id: str,
+    item_id: str,
+    target_repo: Path,
+    *,
+    keep_branch: bool = False,
+) -> list[str]:
+    """Remove one item's worktree and, unless kept, its branch. Returns what it actually did.
+
+    This is cleanup over whatever state is left, so "already gone" is success rather than an
+    error: it runs against crashed runs, hand-deleted directories and repos that have since
+    moved. Nothing here raises; the returned lines are what the CLI prints.
+
+    The prune inside `remove_worktree` is load-bearing, not tidiness. Verified against real
+    git: after a bare `rm -rf` of the worktree directory the *target repo* still lists the
+    worktree, marked `prunable`, and `git branch -D` refuses with "cannot delete branch
+    'x' used by worktree at ...". Pruning first is what makes the branch deletable.
+    """
+    repo = Path(target_repo).resolve()
+    path = worktree_path(runs_root, run_id, item_id)
+    branch = branch_name(run_id, item_id)
+    existed = path.exists()
+    did: list[str] = []
+
+    try:
+        remove_worktree(Worktree(path=path, branch=branch), repo)
+    except (RuntimeError, OSError) as exc:
+        did.append(f"worktree {path}: not removed ({exc})")
+    else:
+        did.append(f"removed worktree {path}" if existed else f"no worktree at {path}")
+
+    if keep_branch:
+        did.append(f"kept branch {branch}")
+        return did
+
+    try:
+        if not _branch_exists(repo, branch):
+            did.append(f"no branch {branch}")
+            return did
+        proc = subprocess.run(
+            ["git", "branch", "-D", branch],
+            cwd=str(repo),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError as exc:  # the repo itself moved or was deleted
+        did.append(f"branch {branch}: not deleted ({exc})")
+        return did
+
+    if proc.returncode == 0:
+        did.append(f"deleted branch {branch}")
+    else:
+        did.append(f"branch {branch}: not deleted ({proc.stderr.strip()})")
+    return did
