@@ -8,7 +8,7 @@ LangGraph nodes return partial updates, not whole states.
 from __future__ import annotations
 
 import operator
-from typing import Annotated, Literal, TypedDict
+from typing import Annotated, Any, Literal, TypedDict
 
 from pydantic import BaseModel, Field
 
@@ -174,6 +174,9 @@ class RunState(TypedDict, total=False):
     gates: list[str]
     max_iterations: int
     max_parallel: int
+    # Keyed by item_id: the decision that resumes a child paused at one of its own gates.
+    # Consumed by the parent on use, so a stale answer never clears the next gate.
+    resume_decisions: dict[str, Any]
     results: Annotated[list[dict], operator.add]
 
 

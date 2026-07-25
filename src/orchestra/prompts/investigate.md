@@ -33,7 +33,7 @@ and say in your report how you addressed each one:
 Revise the existing investigation rather than starting a new one from scratch.
 {% endif %}
 
-Write your investigation to {{ paths.out }} as markdown with exactly these sections:
+Report your investigation as markdown with exactly these sections:
 
 - **Problem** — what is wrong, in one paragraph.
 - **Evidence** — what you read, with `file:line` references.

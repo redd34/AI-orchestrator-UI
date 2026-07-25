@@ -27,7 +27,7 @@ REPORT = {"path": "out.md", "summary": "did the thing", "confidence": "high"}
 # Each role's rendered task section carries a phrase no other role's does, so a
 # RecordedCall can be attributed to a role without the runner being told which it is.
 _ROLE_MARKERS = {
-    "investigate": "Write your investigation to",
+    "investigate": "Report your investigation as markdown",
     "investigation_review": "Read the investigation at",
     "implement": "Approved investigation (implement this)",
     "code_review": "Diff under review:",
@@ -572,3 +572,57 @@ def test_store_tracks_the_item_through_a_gate_without_duplicating_it(repo, tmp_p
     rows = store.list_items("r1")
     assert len(rows) == 1
     assert rows[0]["status"] == "aborted"
+
+
+def test_orchestrator_writes_producer_reports_to_disk(repo, tmp_path):
+    """The producer's stdout IS the artifact — the agent never writes it.
+
+    Regression: `investigate` runs read-only (`--permission-mode plan` for Claude,
+    `--sandbox read-only` for Codex), which forbids file creation. The prompt used to tell
+    it to write investigation.vN.md itself, so the file never appeared and the reviewer
+    rejected every round for a missing investigation until the loop exhausted. Caught by a
+    real end-to-end run, not by any unit test — hence this one.
+    """
+    runner = ScriptedRunner(
+        [
+            RunnerResult(ok=True, raw_stdout="# Problem\ngreet() has no docstring.\n"),
+            APPROVE,
+            RunnerResult(ok=True, raw_stdout="Added the docstring.\n"),
+            APPROVE,
+        ]
+    )
+    graph = build_work_item_graph(checkpointer=InMemorySaver(), runner_factory=lambda _s: runner)
+    graph.invoke(_state(repo, tmp_path), {"configurable": {"thread_id": "artifacts"}})
+
+    item_dir = tmp_path / "runs" / "r1" / "i1"
+    investigation = item_dir / "investigation.v1.md"
+    implementation = item_dir / "implementation.v1.md"
+
+    assert investigation.exists(), "the orchestrator must persist the investigation itself"
+    assert "greet() has no docstring" in investigation.read_text()
+    assert implementation.exists()
+    assert "Added the docstring." in implementation.read_text()
+
+
+def test_producers_are_not_asked_for_json(repo, tmp_path):
+    """Producers emit prose; requiring JSON of them would fail every read-only role."""
+    seen = []
+
+    class Recorder(ScriptedRunner):
+        def run(self, spec, bundle, cwd, *, expect_json=True):
+            seen.append(expect_json)
+            return super().run(spec, bundle, cwd, expect_json=expect_json)
+
+    runner = Recorder(
+        [
+            RunnerResult(ok=True, raw_stdout="report"),
+            APPROVE,
+            RunnerResult(ok=True, raw_stdout="report"),
+            APPROVE,
+        ]
+    )
+    graph = build_work_item_graph(checkpointer=InMemorySaver(), runner_factory=lambda _s: runner)
+    graph.invoke(_state(repo, tmp_path), {"configurable": {"thread_id": "expectjson"}})
+
+    # investigate, investigation_review, implement, code_review
+    assert seen == [False, True, False, True]

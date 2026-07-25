@@ -35,6 +35,6 @@ resets the reviewer's confidence in the whole diff.
 Run the project's tests before you finish, and report the actual result — including a
 failure you could not fix.
 
-Write a summary to {{ paths.out }} as markdown covering: what you changed and why, file
-by file; which tests you added or changed; the test command you ran and its outcome; and
-anything you deliberately left undone.
+Report a summary as markdown covering: what you changed and why, file by file; which tests
+you added or changed; the test command you ran and its outcome; and anything you
+deliberately left undone.

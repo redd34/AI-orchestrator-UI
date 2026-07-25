@@ -165,6 +165,7 @@ def build_work_item_graph(
         out_name: str,
         inv_iteration: int,
         impl_iteration: int,
+        expect_json: bool = True,
     ) -> RunnerResult:
         spec = AgentSpec(**state["agent_specs"][role])
         bundle = render(
@@ -180,7 +181,19 @@ def build_work_item_graph(
             override=state.get("prompt_overrides", {}).get(role),
         )
         cwd = Path(state.get("worktree_path") or state["target_repo"])
-        return factory(spec).run(spec, bundle, cwd)
+        return factory(spec).run(spec, bundle, cwd, expect_json=expect_json)
+
+    def _write_report(state: WorkItemState, name: str, result: RunnerResult) -> None:
+        """Persist a producer's stdout as its artifact.
+
+        Producers cannot write this file themselves: read-only roles run under
+        `--permission-mode plan` / `--sandbox read-only`, which forbid file creation
+        outright. Asking them to meant the investigation artifact was never created and
+        the reviewer rejected every iteration for a missing file. The orchestrator owns
+        artifact paths for every role, exactly as it already did for verdicts.
+        """
+        body = result.raw_stdout.strip() or f"(no output — runner error: {result.error})"
+        (_item_dir(state) / name).write_text(body, encoding="utf-8")
 
     def _persist(state: WorkItemState, config: RunnableConfig | None, update: dict) -> dict:
         """Project the post-update row into the registry. Upsert, so replay is free."""
@@ -257,7 +270,9 @@ def build_work_item_graph(
             out_name=name,
             inv_iteration=it,
             impl_iteration=max(state.get("implementation_iteration", 0), 1),
+            expect_json=False,
         )
+        _write_report(state, name, result)
         update = {
             "investigation_iteration": it,
             "phase": "investigation",
@@ -300,7 +315,9 @@ def build_work_item_graph(
             out_name=f"implementation.v{it}.md",
             inv_iteration=state["investigation_iteration"],
             impl_iteration=it,
+            expect_json=False,
         )
+        _write_report(state, f"implementation.v{it}.md", result)
         wt = Worktree(path=Path(state["worktree_path"]), branch=state["branch"])
         (_item_dir(state) / name).write_text(capture_diff(wt, state["base_ref"]), encoding="utf-8")
 

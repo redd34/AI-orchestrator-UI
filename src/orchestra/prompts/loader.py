@@ -55,14 +55,14 @@ Rules:
 REPORT_CONTRACT = """
 ## Output contract
 
-Write your full output to the file path named above — that file is what the next agent
-reads, so it must stand on its own. Then print ONLY a single JSON object, with no prose
-before it, no code fence, and nothing after it:
+Print your report to standard output as markdown and nothing else — no preamble, no
+sign-off, no wrapping code fence, no JSON. The orchestrator captures exactly what you print
+and saves it as the artifact the next agent reads, so it must stand on its own.
 
-{"path": "<the file you wrote>", "summary": "one sentence", "confidence": "low" | "medium" | "high"}
+Do NOT try to create the artifact file yourself. Read-only roles cannot write files at all,
+and the orchestrator owns artifact paths in every case.
 
-If you could not finish, still write the file, describe what is missing in it, and say
-so in `summary` with `confidence: "low"`.
+If you could not finish, still print the report, and state plainly what is missing and why.
 """
 
 _REVIEW_ROLES = frozenset({"investigation_review", "code_review"})

@@ -6,11 +6,16 @@ Claude Code and Codex CLIs as interchangeable agents.
 
 ## Read first
 
-1. `docs/specs/2026-07-25-agent-orchestra-design.md` — the design and *why*. Sections 6 and 7
-   are the ones you will get wrong if you skip them.
+1. `docs/ARCHITECTURE.md` — how the system works as built, including the four LangGraph rules
+   you will break if you skip it. Start here.
 2. `docs/superpowers/plans/2026-07-25-agent-orchestra.md` — the implementation plan. Find your
-   task, read its **Files** and **Interfaces** blocks.
+   task, read its **Files** and **Interfaces** blocks, and the per-wave "as built" sections
+   (they supersede earlier code blocks where they differ).
 3. `src/orchestra/schemas.py` — every shared type. This is the contract.
+
+Also available: `docs/DECISIONS.md` (why things are this way — read before overturning something
+that looks arbitrary), `docs/TROUBLESHOOTING.md` (symptom-first; every entry is a failure that
+actually happened), and `docs/README.md` (index).
 
 ## Scope discipline
 

@@ -122,12 +122,28 @@ def test_reviewer_roles_get_the_verdict_contract():
 
 
 def test_producer_roles_get_the_report_contract():
+    """Producers print their report; the orchestrator saves it.
+
+    They must never be told to write the artifact themselves — read-only roles run under
+    `--permission-mode plan` / `--sandbox read-only` and cannot create files, so the
+    investigation artifact simply never appeared and every review round rejected it for
+    being missing.
+    """
     for role in PRODUCER_ROLES:
         user = render(role, "claude", CTX).user
-        assert "/tmp/o.md" in user
-        assert '"path"' in user
-        assert '"summary"' in user
+        assert "standard output" in user
+        assert "Do NOT try to create the artifact file yourself" in user
+        assert '"path"' not in user, "producers must not be given a JSON wrapper contract"
         assert "resolved_from_prior" not in user
+
+
+def test_producer_prompts_never_instruct_writing_the_artifact_file():
+    """Regression guard: a prompt telling a read-only agent to write a file is unsatisfiable."""
+    for role in PRODUCER_ROLES:
+        body = (PROMPTS_DIR / f"{role}.md").read_text()
+        lowered = body.lower()
+        assert "write your investigation to" not in lowered
+        assert "write a summary to" not in lowered
 
 
 def test_verdict_contract_lists_every_field_in_the_schema():

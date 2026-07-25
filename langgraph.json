@@ -1,0 +1,8 @@
+{
+  "dependencies": ["."],
+  "graphs": {
+    "run": "./src/orchestra/studio.py:run_graph",
+    "work_item": "./src/orchestra/studio.py:work_item_graph"
+  },
+  "env": ".env"
+}
