@@ -1,0 +1,144 @@
+"""Prompt composition: base.md + <role>.md + state override, plus the output contract.
+
+Two properties matter here.
+
+Files are **hot-read on every call**, never cached at import, so a prompt can be edited
+between loop iterations while `langgraph dev` stays up.
+
+The output contract is appended **programmatically** rather than hand-written into each
+markdown file. Four prompt files each restating the Verdict shape is four places to drift
+from `schemas.py`; here there is one, and `tests/test_prompts.py` asserts it covers every
+field the model declares.
+"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+from jinja2 import StrictUndefined, Template
+
+from orchestra.schemas import PromptBundle
+
+PROMPTS_DIR = Path(__file__).parent
+
+BASE_FILE = "base.md"
+
+# Mirrors orchestra.schemas.Verdict. Kept honest by
+# test_verdict_contract_lists_every_field_in_the_schema.
+VERDICT_CONTRACT = """
+## Output contract
+
+When you are done, print ONLY a single JSON object on its own — no prose before it, no
+code fence, nothing after it. It must match this shape exactly:
+
+{
+  "approved": true | false,
+  "confidence": "low" | "medium" | "high",
+  "blocking":     [{"what": "...", "where": "file.py:12", "why": "..."}],
+  "non_blocking": [{"what": "...", "where": "file.py:34"}],
+  "resolved_from_prior": [{"item": "...", "status": "fixed" | "not_fixed" | "n/a"}],
+  "rationale": "one paragraph explaining the decision"
+}
+
+Rules:
+
+- Set `approved` to true only if `blocking` is empty. Anything in `blocking` sends the
+  work back for another round regardless of the flag.
+- `resolved_from_prior` must account for every blocking item from the previous round,
+  one entry each — `fixed`, `not_fixed`, or `n/a` if it no longer applies. On the first
+  round it is an empty list.
+- `where` is a real `file:line` you actually looked at.
+- `confidence` describes your confidence in this verdict, not in the work you reviewed.
+"""
+
+REPORT_CONTRACT = """
+## Output contract
+
+Write your full output to the file path named above — that file is what the next agent
+reads, so it must stand on its own. Then print ONLY a single JSON object, with no prose
+before it, no code fence, and nothing after it:
+
+{"path": "<the file you wrote>", "summary": "one sentence", "confidence": "low" | "medium" | "high"}
+
+If you could not finish, still write the file, describe what is missing in it, and say
+so in `summary` with `confidence: "low"`.
+"""
+
+_REVIEW_ROLES = frozenset({"investigation_review", "code_review"})
+
+
+def resolve_prompt_file(role: str, vendor: str) -> Path:
+    """Prefer `<role>.<vendor>.md` when it exists, else `<role>.md`.
+
+    The vendor-specific files are a hook, not a default: one is added only when a vendor
+    demonstrably needs different handling.
+    """
+    specific = PROMPTS_DIR / f"{role}.{vendor}.md"
+    if specific.exists():
+        return specific
+    generic = PROMPTS_DIR / f"{role}.md"
+    if not generic.exists():
+        raise FileNotFoundError(f"no prompt file for role {role!r} (looked in {PROMPTS_DIR})")
+    return generic
+
+
+def render(role: str, vendor: str, ctx: dict, override: str | None = None) -> PromptBundle:
+    """Compose the prompt for `role` as executed by `vendor`.
+
+    System = base house rules, then the role's system section, then `override` (the
+    per-run `prompt_overrides[role]` from graph state). User = the role's task section
+    with the output contract appended.
+    """
+    base_system, _ = _split_sections(_read(PROMPTS_DIR / BASE_FILE))
+    role_system, role_task = _split_sections(_read(resolve_prompt_file(role, vendor)))
+
+    system_parts = [_tpl(base_system, ctx), _tpl(role_system, ctx)]
+    if override:
+        system_parts.append(override.strip())
+
+    contract = VERDICT_CONTRACT if role in _REVIEW_ROLES else REPORT_CONTRACT
+    user = _tpl(role_task, ctx).strip() + "\n" + contract
+
+    return PromptBundle(
+        system="\n\n".join(part for part in system_parts if part),
+        user=user,
+    )
+
+
+def _read(path: Path) -> str:
+    """Every read goes through here as a reminder that nothing is cached."""
+    return path.read_text(encoding="utf-8")
+
+
+def _split_sections(text: str) -> tuple[str, str]:
+    """Split a prompt file into its `# System` and `# Task` halves.
+
+    Content before either heading is ignored, so a file may carry an editor's note at the
+    top without it reaching an agent.
+    """
+    system: list[str] = []
+    task: list[str] = []
+    current: list[str] | None = None
+    for line in text.splitlines():
+        heading = line.strip().lower()
+        if heading == "# system":
+            current = system
+            continue
+        if heading == "# task":
+            current = task
+            continue
+        if current is not None:
+            current.append(line)
+    return "\n".join(system).strip(), "\n".join(task).strip()
+
+
+_BLANK_RUN = re.compile(r"\n{3,}")
+
+
+def _tpl(text: str, ctx: dict) -> str:
+    """StrictUndefined: a missing context key is a loud error, not a silent blank."""
+    rendered = Template(text, undefined=StrictUndefined, keep_trailing_newline=True).render(**ctx)
+    # A skipped {% if %} block leaves its surrounding newlines behind; collapse the gaps
+    # so a prompt with no prior verdict does not arrive full of holes.
+    return _BLANK_RUN.sub("\n\n", rendered)
