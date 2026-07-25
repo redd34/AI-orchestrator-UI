@@ -51,10 +51,11 @@ app = typer.Typer(
 RUNNER_FACTORY: Callable[[AgentSpec], BaseRunner] | None = None
 
 # What a human may type at a gate. `approve`/`abort` answer a phase gate; an exhausted loop
-# offers `accept`/`more`/`abort`. The graph normalises anything else to "carry on", so an
-# unknown decision is rejected here rather than silently approving something. `edit` is
-# deliberately absent: editing the item list needs a new list, which only Studio can supply.
-DECISIONS = ("approve", "abort", "accept", "more")
+# offers `accept`/`more`/`abort`; a killed agent offers `retry`/`skip`/`abort`. The graph
+# normalises anything else to "carry on", so an unknown decision is rejected here rather
+# than silently approving something. `edit` is deliberately absent: editing the item list
+# needs a new list, which only Studio can supply.
+DECISIONS = ("approve", "abort", "accept", "more", "retry", "skip")
 
 
 # ---------------------------------------------------------------------------

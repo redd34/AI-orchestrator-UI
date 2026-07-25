@@ -298,4 +298,8 @@ class StubRunner(BaseRunner):
         payload = self.responses[self.call_count]
         self.call_count += 1
         self.calls.append(RecordedCall(spec=spec, bundle=bundle, cwd=Path(cwd)))
+        # A scripted failure: what a killed, crashed or timed-out agent looks like to a
+        # node. Tests of the kill seam need one that ok=True responses cannot express.
+        if "__error__" in payload:
+            return RunnerResult(ok=False, raw_stdout="", error=str(payload["__error__"]))
         return RunnerResult(ok=True, raw_stdout=json.dumps(payload), parsed=payload)

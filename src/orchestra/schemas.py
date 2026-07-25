@@ -155,6 +155,9 @@ class WorkItemState(TypedDict, total=False):
     # the last write wins and earlier iterations vanish.
     artifacts: Annotated[list[dict], operator.add]
     last_verdict: dict | None
+    # Set only when a node observed a failed call *and* a kill marker: the routers send
+    # such an item to a killed_* pause instead of looping. Cleared by that node's exit.
+    interrupted: bool
     status: ItemStatus
 
 

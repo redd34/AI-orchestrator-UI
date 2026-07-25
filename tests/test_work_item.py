@@ -630,3 +630,103 @@ def test_producers_are_not_asked_for_json(repo, tmp_path):
 
     # investigate, investigation_review, implement, code_review
     assert seen == [False, True, False, True]
+
+
+# ---------------------------------------------------------------------------
+# kill seam: a deliberately killed agent pauses with retry / skip / abort
+# ---------------------------------------------------------------------------
+
+
+def _control_file(tmp_path, run_id="r1", item_id="i1"):
+    d = tmp_path / "runs" / run_id / item_id
+    d.mkdir(parents=True, exist_ok=True)
+    return d / "control.json"
+
+
+KILLED = {"__error__": "terminated by user"}
+
+
+def test_killed_investigate_pauses_with_retry_skip_abort(repo, tmp_path):
+    """A deliberate kill (control marker + failed call) pauses instead of looping."""
+    _control_file(tmp_path).write_text('{"action": "interrupt"}')
+    graph, stub = _graph([KILLED, REPORT, APPROVE])
+    cfg = {"configurable": {"thread_id": "t-kill"}}
+    result = graph.invoke(_state(repo, tmp_path, gates=["investigation"]), cfg)
+
+    pending = result["__interrupt__"][0].value
+    assert pending["kind"] == "killed"
+    assert pending["phase"] == "investigation"
+    assert pending["options"] == ["retry", "skip", "abort"]
+    assert not _control_file(tmp_path).exists(), "the marker must be consumed"
+
+    # retry runs investigate again and the loop proceeds normally
+    graph.invoke(Command(resume={"decision": "retry"}), cfg)
+    values = graph.get_state(cfg).values
+    assert values["investigation_iteration"] == 2
+    assert values["interrupted"] is False
+    assert stub.call_count == 3
+
+
+def test_ordinary_failure_without_marker_still_just_loops(repo, tmp_path):
+    """No marker → a failed call stays a rejecting-verdict iteration (Decision 10)."""
+    graph, stub = _graph([REPORT, {"__error__": "codex fell over"}, REPORT, APPROVE])
+    cfg = {"configurable": {"thread_id": "t-fail"}}
+    result = graph.invoke(_state(repo, tmp_path, gates=["investigation"]), cfg)
+    assert result["__interrupt__"][0].value["kind"] == "gate"  # not "killed"
+    values = graph.get_state(cfg).values
+    assert values["investigation_iteration"] == 2  # it looped, it did not pause
+    assert not values.get("interrupted")
+
+
+def test_marker_survives_successful_calls(repo, tmp_path):
+    """Only a *failed* call consumes the marker, so a kill lands on the stage it hit."""
+    _control_file(tmp_path).write_text('{"action": "interrupt"}')
+    graph, _ = _graph([REPORT, APPROVE, KILLED])
+    cfg = {"configurable": {"thread_id": "t-survive"}}
+    graph.invoke(_state(repo, tmp_path), cfg)  # gates=[] → investigation flows to implement
+    pending = graph.get_state(cfg).tasks[0].interrupts[0].value
+    assert pending["kind"] == "killed"
+    assert pending["phase"] == "implementation"
+
+
+def test_killed_implement_skip_advances(repo, tmp_path):
+    _control_file(tmp_path).write_text('{"action": "interrupt"}')
+    graph, _ = _graph([REPORT, APPROVE, KILLED])
+    cfg = {"configurable": {"thread_id": "t-skip"}}
+    graph.invoke(_state(repo, tmp_path), cfg)
+    graph.invoke(Command(resume={"decision": "skip"}), cfg)
+    values = graph.get_state(cfg).values
+    assert values["status"] == "done"  # gates=[] → skip goes straight to finalize
+    assert values["interrupted"] is False
+
+
+def test_killed_abort_ends_the_item(repo, tmp_path):
+    _control_file(tmp_path).write_text('{"action": "interrupt"}')
+    graph, _ = _graph([KILLED])
+    cfg = {"configurable": {"thread_id": "t-abort"}}
+    graph.invoke(_state(repo, tmp_path), cfg)
+    graph.invoke(Command(resume={"decision": "abort"}), cfg)
+    assert graph.get_state(cfg).values["status"] == "aborted"
+
+
+def test_killed_skip_at_investigation_honours_the_gate(repo, tmp_path):
+    """skip must not smuggle an unreviewed investigation past a configured gate."""
+    _control_file(tmp_path).write_text('{"action": "interrupt"}')
+    graph, _ = _graph([KILLED])
+    cfg = {"configurable": {"thread_id": "t-skipgate"}}
+    graph.invoke(_state(repo, tmp_path, gates=["investigation"]), cfg)
+    graph.invoke(Command(resume={"decision": "skip"}), cfg)
+    pending = graph.get_state(cfg).tasks[0].interrupts[0].value
+    assert pending["kind"] == "gate" and pending["gate"] == "investigation"
+
+
+def test_reinvoking_a_killed_thread_returns_to_the_pause(repo, tmp_path):
+    """L2: re-invoking with input restarts from START — it must not re-run the agent."""
+    _control_file(tmp_path).write_text('{"action": "interrupt"}')
+    graph, stub = _graph([KILLED])
+    cfg = {"configurable": {"thread_id": "t-reentry"}}
+    state = _state(repo, tmp_path)
+    graph.invoke(state, cfg)
+    result = graph.invoke(state, cfg)  # what a parent pass does to a non-paused child
+    assert result["__interrupt__"][0].value["kind"] == "killed"
+    assert stub.call_count == 1, "the killed stage must not be replayed silently"

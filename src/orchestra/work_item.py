@@ -59,6 +59,21 @@ def _item_dir(state: WorkItemState) -> Path:
     return worktree_path(Path(state["runs_root"]), state["run_id"], state["item"]["item_id"]).parent
 
 
+def _consume_control(state: WorkItemState) -> bool:
+    """True if a kill marker was present, removing it.
+
+    Call this only once a call has already failed. Consuming it here is what makes a
+    deliberate kill pause the item exactly once, while timeouts and crashes keep costing
+    a normal loop iteration; consuming it on a *successful* call would let a marker
+    written mid-run evaporate against the wrong stage.
+    """
+    marker = _item_dir(state) / "control.json"
+    if marker.exists():
+        marker.unlink()
+        return True
+    return False
+
+
 def _max_iterations(state: WorkItemState) -> int:
     return state.get("max_iterations") or DEFAULT_MAX_ITERATIONS
 
@@ -288,10 +303,13 @@ def build_work_item_graph(
             expect_json=False,
         )
         _write_report(state, name, result)
+        # `not result.ok` first: the marker must survive a stage that succeeded.
+        interrupted = not result.ok and _consume_control(state)
         update = {
             "investigation_iteration": it,
             "phase": "investigation",
             "status": "investigating",
+            "interrupted": interrupted,
             "artifacts": [_artifact(state, "investigate", it, name, "report", result.ok)],
         }
         return _persist(state, config, update)
@@ -312,10 +330,12 @@ def build_work_item_graph(
         (_item_dir(state) / name).write_text(json.dumps(verdict, indent=2), encoding="utf-8")
 
         status = _review_status(state, "investigation", it, verdict, "investigating")
+        interrupted = not result.ok and _consume_control(state)
 
         update = {
             "last_verdict": verdict,
             "status": status,
+            "interrupted": interrupted,
             "artifacts": [_artifact(state, "investigation_review", it, name, "verdict", result.ok)],
         }
         return _persist(state, config, update)
@@ -336,10 +356,12 @@ def build_work_item_graph(
         wt = Worktree(path=Path(state["worktree_path"]), branch=state["branch"])
         (_item_dir(state) / name).write_text(capture_diff(wt, state["base_ref"]), encoding="utf-8")
 
+        interrupted = not result.ok and _consume_control(state)
         update = {
             "implementation_iteration": it,
             "phase": "implementation",
             "status": "implementing",
+            "interrupted": interrupted,
             "artifacts": [_artifact(state, "implement", it, name, "diff", result.ok)],
         }
         return _persist(state, config, update)
@@ -359,10 +381,12 @@ def build_work_item_graph(
         (_item_dir(state) / name).write_text(json.dumps(verdict, indent=2), encoding="utf-8")
 
         status = _review_status(state, "final", it, verdict, "implementing")
+        interrupted = not result.ok and _consume_control(state)
 
         update = {
             "last_verdict": verdict,
             "status": status,
+            "interrupted": interrupted,
             "artifacts": [_artifact(state, "code_review", it, name, "verdict", result.ok)],
         }
         return _persist(state, config, update)
@@ -412,6 +436,72 @@ def build_work_item_graph(
             _persist(state, config, update)
             return Command(update=update, goto=END)
         return Command(goto="finalize")
+
+    def killed_investigation(
+        state: WorkItemState, config: RunnableConfig
+    ) -> Command[Literal["investigate", "implement", "gate_investigation", "__end__"]]:
+        # interrupt() FIRST — this node re-runs from the top on resume.
+        decision, _ = _resume(
+            interrupt(
+                {
+                    "kind": "killed",
+                    "phase": "investigation",
+                    "iteration": state.get("investigation_iteration", 0),
+                    "artifacts": state.get("artifacts", []),
+                    "options": ["retry", "skip", "abort"],
+                }
+            )
+        )
+        if decision == "abort":
+            update = {"status": "aborted", "interrupted": False}
+            _persist(state, config, update)
+            return Command(update=update, goto=END)
+        if decision == "skip":
+            # skip advances past the *stage*, not past a human gate the run configured.
+            if "investigation" in state.get("gates", []):
+                update = {"interrupted": False, "status": "awaiting_gate"}
+                _persist(state, config, update)
+                return Command(update=update, goto="gate_investigation")
+            update = {
+                "interrupted": False,
+                "phase": "implementation",
+                "status": "implementing",
+            }
+            _persist(state, config, update)
+            return Command(update=update, goto="implement")
+        update = {"interrupted": False, "status": "investigating"}
+        _persist(state, config, update)
+        return Command(update=update, goto="investigate")
+
+    def killed_implementation(
+        state: WorkItemState, config: RunnableConfig
+    ) -> Command[Literal["implement", "gate_final", "finalize", "__end__"]]:
+        decision, _ = _resume(
+            interrupt(
+                {
+                    "kind": "killed",
+                    "phase": "implementation",
+                    "iteration": state.get("implementation_iteration", 0),
+                    "artifacts": state.get("artifacts", []),
+                    "options": ["retry", "skip", "abort"],
+                }
+            )
+        )
+        if decision == "abort":
+            update = {"status": "aborted", "interrupted": False}
+            _persist(state, config, update)
+            return Command(update=update, goto=END)
+        if decision == "skip":
+            if "final" in state.get("gates", []):
+                update = {"interrupted": False, "status": "awaiting_gate"}
+                _persist(state, config, update)
+                return Command(update=update, goto="gate_final")
+            update = {"interrupted": False}
+            _persist(state, config, update)
+            return Command(update=update, goto="finalize")
+        update = {"interrupted": False, "status": "implementing"}
+        _persist(state, config, update)
+        return Command(update=update, goto="implement")
 
     def exhausted_investigation(
         state: WorkItemState, config: RunnableConfig
@@ -476,9 +566,25 @@ def build_work_item_graph(
 
     # ---- routers -------------------------------------------------------
 
+    def after_investigate(
+        state: WorkItemState,
+    ) -> Literal["killed_investigation", "investigation_review"]:
+        return "killed_investigation" if state.get("interrupted") else "investigation_review"
+
+    def after_implement(state: WorkItemState) -> Literal["killed_implementation", "code_review"]:
+        return "killed_implementation" if state.get("interrupted") else "code_review"
+
     def after_investigation_review(
         state: WorkItemState,
-    ) -> Literal["investigate", "gate_investigation", "implement", "exhausted_investigation"]:
+    ) -> Literal[
+        "investigate",
+        "gate_investigation",
+        "implement",
+        "exhausted_investigation",
+        "killed_investigation",
+    ]:
+        if state.get("interrupted"):
+            return "killed_investigation"
         verdict = Verdict(**state["last_verdict"])
         if verdict.advances:
             if "investigation" in state.get("gates", []):
@@ -490,7 +596,15 @@ def build_work_item_graph(
 
     def after_code_review(
         state: WorkItemState,
-    ) -> Literal["implement", "gate_final", "finalize", "exhausted_implementation"]:
+    ) -> Literal[
+        "implement",
+        "gate_final",
+        "finalize",
+        "exhausted_implementation",
+        "killed_implementation",
+    ]:
+        if state.get("interrupted"):
+            return "killed_implementation"
         verdict = Verdict(**state["last_verdict"])
         if verdict.advances:
             return "gate_final" if "final" in state.get("gates", []) else "finalize"
@@ -507,6 +621,14 @@ def build_work_item_graph(
         """
         if state.get("status") in {"done", "aborted"} or state.get("phase") == "done":
             return END
+        if state.get("interrupted"):
+            # The human never answered the kill; replaying the stage would spend a
+            # second agent call to ask the same question.
+            return (
+                "killed_implementation"
+                if state.get("phase") == "implementation"
+                else "killed_investigation"
+            )
         if state.get("phase") == "implementation":
             if not state.get("implementation_iteration") or not state.get("last_verdict"):
                 return "implement"
@@ -528,6 +650,8 @@ def build_work_item_graph(
         .add_node("code_review", code_review)
         .add_node("gate_final", gate_final)
         .add_node("exhausted_implementation", exhausted_implementation)
+        .add_node("killed_investigation", killed_investigation)
+        .add_node("killed_implementation", killed_implementation)
         .add_node("finalize", finalize)
         .add_edge(START, "setup_worktree")
         .add_conditional_edges(
@@ -541,20 +665,38 @@ def build_work_item_graph(
                 "gate_final",
                 "exhausted_implementation",
                 "finalize",
+                "killed_investigation",
+                "killed_implementation",
                 END,
             ],
         )
-        .add_edge("investigate", "investigation_review")
+        .add_conditional_edges(
+            "investigate", after_investigate, ["killed_investigation", "investigation_review"]
+        )
         .add_conditional_edges(
             "investigation_review",
             after_investigation_review,
-            ["investigate", "gate_investigation", "implement", "exhausted_investigation"],
+            [
+                "investigate",
+                "gate_investigation",
+                "implement",
+                "exhausted_investigation",
+                "killed_investigation",
+            ],
         )
-        .add_edge("implement", "code_review")
+        .add_conditional_edges(
+            "implement", after_implement, ["killed_implementation", "code_review"]
+        )
         .add_conditional_edges(
             "code_review",
             after_code_review,
-            ["implement", "gate_final", "finalize", "exhausted_implementation"],
+            [
+                "implement",
+                "gate_final",
+                "finalize",
+                "exhausted_implementation",
+                "killed_implementation",
+            ],
         )
         .add_edge("finalize", END)
     )
