@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>agent-orchestra</title>
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+  <div id="app">
+    <aside id="sidebar">
+      <header>
+        <h1>agent-orchestra</h1>
+        <button id="new-run-btn" type="button">+ new run</button>
+      </header>
+      <ul id="run-list"></ul>
+    </aside>
+    <main id="main">
+      <section id="items-pane">
+        <h2 id="run-title">select a run</h2>
+        <div id="pending-box"></div>
+        <div id="item-tree"></div>
+      </section>
+      <section id="detail-pane">
+        <header id="detail-header"></header>
+        <nav id="tabs">
+          <button data-tab="output" class="active" type="button">output</button>
+          <button data-tab="prompt" type="button">prompt</button>
+          <button data-tab="verdict" type="button">verdict</button>
+        </nav>
+        <pre id="detail-body">select an invocation</pre>
+      </section>
+    </main>
+    <dialog id="new-run-dialog">
+      <form id="new-run-form" method="dialog">
+        <h2>New run</h2>
+        <label>Repository path <input name="repo" required placeholder="/Users/you/code/project"></label>
+        <label>Base ref <input name="base_ref" value="main"></label>
+        <label>Mode
+          <select name="mode">
+            <option value="goal">goal — master decomposes it</option>
+            <option value="items">items — one per line</option>
+          </select>
+        </label>
+        <label>Goal / items <textarea name="body" rows="6"
+          placeholder="goal text, or one item per line; append [skip] to skip investigation"></textarea></label>
+        <label>Gates <input name="gates" value="investigation,final"></label>
+        <label>Max iterations <input name="max_iterations" type="number" value="3" min="1"></label>
+        <fieldset id="staffing"><legend>Staffing (vendor per role)</legend></fieldset>
+        <p id="launch-error"></p>
+        <menu>
+          <button value="cancel" type="submit">cancel</button>
+          <button value="launch" type="submit" id="launch-btn">launch</button>
+        </menu>
+      </form>
+    </dialog>
+  </div>
+  <script src="/static/app.js"></script>
+</body>
+</html>
