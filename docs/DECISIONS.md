@@ -232,3 +232,34 @@ commit's tree unbuildable — then created a branch and pushed it to the remote.
 **Revised.** Disjoint file *ownership* does not prevent a non-disjoint `git add -A`. Future
 parallel waves must **enforce** this: one git worktree per agent, or a pre-commit hook. Do not
 rely on instruction-following for something mechanically preventable.
+
+---
+
+## 17. The web UI is an observer that spawns CLI processes
+
+**Context.** A UI was wanted: launch runs, watch live output, act on gates, kill an agent. A TUI
+was specced first (`specs/2026-07-25-tui-design.md`); the user chose a web page.
+
+**Choice.** `orchestra serve`: FastAPI + SSE and a no-build vanilla-JS page. The server tails
+files and polls the registry; every mutation spawns a detached `orchestra run` / `orchestra
+resume`; kill is a `control.json` marker plus SIGTERM, and the graph pauses that item on
+retry/skip/abort. Parallelism is across runs — one process per run — not within one.
+
+**Consequence.** No daemon, no IPC, closing the browser or the server kills nothing, and the CLI
+and UI stay interchangeable mid-run. The TUI spec's Part A (streamed logs, prompt and meta
+files) shipped as the foundation, and its §7 governing rule — render what the run reports, never
+hardcode the pipeline — is enforced by tests, so pipeline-as-data stays reachable.
+
+What this costs, plainly:
+
+- ~2s polling latency on tree updates, and a launch form that names the default four roles even
+  though the tree it renders does not.
+- "Live" output is only as live as the vendor makes it. `claude -p` writes stdout in one burst
+  at exit, so the tail stalls and then floods. The streaming path is correct — a test with a
+  line-buffered script proves it — but true token-by-token output needs a vendor-specific
+  streaming output format, which is a follow-up.
+- No authentication. It binds `127.0.0.1` and is single-user; exposing it hands a stranger
+  arbitrary process spawning.
+- Kill classification depends on the marker *and* a failed call. An agent that dies without a
+  marker (timeout, crash) still costs an ordinary loop iteration, which is the pre-existing
+  behaviour and deliberately unchanged.

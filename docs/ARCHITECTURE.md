@@ -91,6 +91,16 @@ finalize
 Each work item is **its own thread** with its own checkpoint history, so it is independently
 resumable, forkable, killable and re-runnable. Gates never collide between items.
 
+Two paths are not in the diagram. A **killed** agent routes to `killed_investigation` or
+`killed_implementation` — interrupt nodes offering **retry / skip / abort** — instead of
+looping. What distinguishes a kill from an ordinary failure is the pair of a `control.json`
+marker in the item directory *and* a call that actually failed: the node consumes the marker
+only on failure, so a timeout or a crash with no marker still costs one normal loop iteration,
+and a marker left behind by an agent that finished anyway is harmless. Choosing `skip` at a
+phase still honours whatever gate is configured for it. Separately, an item with
+`skip_investigation` set enters at `implement` after `setup_worktree`: it never investigates,
+and its investigation gate never fires.
+
 ### Parent graph — a run (`graph.py`)
 
 ```
@@ -139,15 +149,35 @@ Two vendors cannot share memory, and each has its own context window. So every n
 file and state carries the **path**.
 
 ```
-runs/<run_id>/<item_id>/
-  worktree/                  git worktree on branch orchestra/<run_id>/<item_id>
-  investigation.v1.md        review.v1.json
-  investigation.v2.md        review.v2.json        ← v1 is never overwritten
-  diff.v1.patch              code_review.v1.json
+runs/<run_id>/
+  run.pid                        pid of the process driving this run, removed when the pass
+                                 ends; `cli.pid_alive()` is the liveness probe
+  <item_id>/
+    worktree/                    git worktree on branch orchestra/<run_id>/<item_id>
+    investigation.v1.md          review.v1.json
+    investigation.v2.md          review.v2.json      ← v1 is never overwritten
+    implementation.v1.md         code_review.v1.json
+    diff.v1.patch
+    control.json                 {"action": "interrupt"} — a kill marker
+    logs/
+      implement.v1.log           the agent's stdout, teed as it arrives
+      implement.v1.prompt.md     the exact rendered prompt
+      implement.v1.meta.json     role, iteration, vendor, model, effort, sandbox, pid, argv,
+                                 started_at, finished_at, exit_code
 ```
 
 Versioning per iteration is what lets you read `v1 → v2 → v3` and see exactly where a loop
-drifted. It is also what a future queue UI renders.
+drifted. It is also what the web UI renders.
+
+The `logs/` triplet is what makes a run watchable. `BaseRunner.run()` uses `Popen` and tees
+stdout to the `.log` as it arrives; `.meta.json` is written **twice** — once on spawn with null
+outcome fields, so a viewer knows a call is in flight and which pid to signal, and again on
+exit with the exit code and timings. Those paths are built by string concatenation, never
+`with_suffix()`: `Path("investigate.v1").with_suffix(".log")` is `investigate.log`, which would
+fold every iteration into one file.
+
+`run.pid` answers the question a log tail cannot: whether "no new output for five minutes"
+means an agent is thinking or the driving process died.
 
 **Investigation and implementation iterations are tracked separately.** Conflating them pointed
 the implementer at the *rejected* investigation after a two-round review *(also a real bug)*.
@@ -169,6 +199,39 @@ Consequence, learned the hard way: the registry must never reject a write the ch
 already accepted. `NOT NULL` columns broke partial upserts, because SQLite evaluates the
 constraint before conflict resolution — so `upsert_run(run_id=…, status="done")` on a phase
 transition raised `IntegrityError`. Validation belongs in `schemas.py`.
+
+---
+
+## The web server: an observer that spawns processes
+
+`orchestra serve` (`server.py`) is FastAPI + uvicorn serving a no-build vanilla-JS page from
+`static/`. It holds **no run state of its own**. Everything it shows it reads back off disk —
+tailing log files, polling the run registry, reading the checkpointer — and everything it
+changes it does by spawning a detached `orchestra run` or `orchestra resume`, exactly as a human
+at a terminal would. Stopping the server therefore kills nothing, and a run can be driven from
+the CLI and the page interchangeably.
+
+| Endpoint | Does |
+|---|---|
+| `GET /` | The page |
+| `GET /api/runs` | Every run and its status, from the registry |
+| `GET /api/runs/{run_id}` | One run: its items, and the invocation tree discovered from disk |
+| `GET /api/runs/{run_id}/pending` | What the run and its items are interrupted on |
+| `GET /api/file?path=…` | One artifact's contents, jailed to `runs_root` |
+| `GET /api/tail?path=…` | SSE live tail of a log file |
+| `POST /api/runs` | Launch: writes `items.json` / `agent_specs.json`, spawns `orchestra run` |
+| `POST /api/runs/{run_id}/resume` | Release a gate — spawns `orchestra resume` |
+| `POST /api/runs/{run_id}/items/{item_id}/kill` | Write `control.json`, then SIGTERM the agent |
+
+The kill endpoint writes the marker **before** the signal. That order is what guarantees the
+node classifies the death as deliberate rather than as a timeout when it observes the failed
+call.
+
+The invocation tree is discovered from the `logs/` directory rather than derived from a known
+pipeline shape, so it assumes nothing about which roles exist. The launch form is the one place
+that still names the default four roles.
+
+It binds `127.0.0.1`, is single-user and has no authentication. Do not expose it.
 
 ---
 
@@ -219,12 +282,15 @@ round: each iteration looks like progress and it never terminates. Three things 
 | `schemas.py` | Every shared type. The contract. | ✅ |
 | `runners/base.py` | `BaseRunner`, JSON extraction, `StubRunner` | ✅ |
 | `runners/codex.py`, `runners/claude_code.py` | Per-vendor argv | ✅ |
+| `runners/cursor.py` | Per-vendor argv for `cursor-agent` | ⚠️ unverified |
 | `workspace.py` | Worktree lifecycle, diff capture | ✅ |
 | `store.py` | Run registry (upsert-only) | ✅ |
 | `prompts/` | Role prompts + Jinja loader | ✅ |
 | `work_item.py` | Child graph: the two loops | ✅ |
 | `graph.py` | Parent graph: router, master, spawn | ✅ |
 | `cli.py` | `orchestra run / runs / show / resume` | ✅ |
+| `server.py` | `orchestra serve`: HTTP + SSE over the runs directory | ✅ |
+| `static/` | `index.html`, `app.css`, `app.js` — the page, no build step | ✅ |
 | `studio.py` | Zero-parameter graph factories for `langgraph dev` | ✅ |
 | `langgraph.json` | Studio wiring | ✅ |
 
@@ -234,8 +300,10 @@ round: each iteration looks like progress and it never terminates. Three things 
 fails at startup. Wrapping was preferred over collapsing signatures that every other module
 and test already depends on.
 
-Deferred by design: the Cursor runner (`Vendor` already includes `"cursor"`, so it is additive),
-real parallelism in `spawn_children`, and the work-item queue UI.
+`runners/cursor.py` is written and registered in `RUNNERS`, but its flags have never been run
+against a real `cursor-agent` binary, so it is implemented, not working. Deferred by design:
+real parallelism *within* a run (`spawn_children` still runs items serially; parallelism is
+across runs, one detached process each), and auth on the server.
 
 ---
 
