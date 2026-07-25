@@ -11,6 +11,7 @@ from langgraph.types import Command
 from orchestra.runners.base import BaseRunner, RecordedCall, RunnerError, StubRunner
 from orchestra.runners.claude_code import ClaudeRunner
 from orchestra.runners.codex import CodexRunner
+from orchestra.runners.cursor import CursorRunner
 from orchestra.schemas import AgentSpec, RunnerResult
 from orchestra.store import Store
 from orchestra.work_item import RUNNERS, _default_runner_factory, build_work_item_graph
@@ -126,7 +127,11 @@ def _names(result):
 
 
 def test_runners_map_covers_the_implemented_vendors_only():
-    assert dict(RUNNERS) == {"claude": ClaudeRunner, "codex": CodexRunner}
+    assert dict(RUNNERS) == {
+        "claude": ClaudeRunner,
+        "codex": CodexRunner,
+        "cursor": CursorRunner,
+    }
 
 
 def test_default_runner_factory_builds_the_matching_runner():
@@ -134,9 +139,15 @@ def test_default_runner_factory_builds_the_matching_runner():
     assert isinstance(_default_runner_factory(AgentSpec(vendor="codex")), CodexRunner)
 
 
+def test_default_runner_factory_builds_the_cursor_runner():
+    assert isinstance(_default_runner_factory(AgentSpec(vendor="cursor")), CursorRunner)
+
+
 def test_default_runner_factory_rejects_an_unimplemented_vendor():
-    with pytest.raises(ValueError, match="cursor"):
-        _default_runner_factory(AgentSpec(vendor="cursor"))
+    # model_construct skips validation: Vendor has no unimplemented member left, so the
+    # only way to reach the factory's error path is to bypass the Literal.
+    with pytest.raises(ValueError, match="nope"):
+        _default_runner_factory(AgentSpec.model_construct(vendor="nope"))
 
 
 # ---------------------------------------------------------------------------

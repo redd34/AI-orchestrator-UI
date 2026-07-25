@@ -29,6 +29,7 @@ from orchestra.prompts.loader import render
 from orchestra.runners.base import BaseRunner
 from orchestra.runners.claude_code import ClaudeRunner
 from orchestra.runners.codex import CodexRunner
+from orchestra.runners.cursor import CursorRunner
 from orchestra.schemas import (
     DEFAULT_MAX_ITERATIONS,
     AgentSpec,
@@ -43,7 +44,8 @@ from orchestra.workspace import Worktree, capture_diff, ensure_worktree, worktre
 RUNNERS: dict[str, type[BaseRunner]] = {
     "claude": ClaudeRunner,
     "codex": CodexRunner,
-}  # add "cursor": CursorRunner when the appendix task is done
+    "cursor": CursorRunner,
+}
 
 
 def _default_runner_factory(spec: AgentSpec) -> BaseRunner:
