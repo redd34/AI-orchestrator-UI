@@ -4,6 +4,7 @@ Start wherever matches what you're doing.
 
 | I want to… | Read |
 |---|---|
+| Get it running, and check my environment is sane | [`ONBOARDING.md`](ONBOARDING.md) |
 | Understand how the system works | [`ARCHITECTURE.md`](ARCHITECTURE.md) |
 | Know why it was built this way | [`DECISIONS.md`](DECISIONS.md) |
 | Fix something that's misbehaving | [`TROUBLESHOOTING.md`](TROUBLESHOOTING.md) |
@@ -11,6 +12,8 @@ Start wherever matches what you're doing.
 | Understand streamed agent output, or the TUI that was not built | [`specs/2026-07-25-tui-design.md`](specs/2026-07-25-tui-design.md) |
 | Pick up unfinished implementation work | [`superpowers/plans/2026-07-25-agent-orchestra.md`](superpowers/plans/2026-07-25-agent-orchestra.md) |
 | See how the web UI was built | [`superpowers/plans/2026-07-25-web-ui.md`](superpowers/plans/2026-07-25-web-ui.md) |
+| Understand the prompt workbench, as designed | [`superpowers/specs/2026-07-26-prompt-workbench-design.md`](superpowers/specs/2026-07-26-prompt-workbench-design.md) |
+| Build the prompt workbench, or the skip-investigation switch | [`superpowers/plans/2026-07-26-prompt-workbench.md`](superpowers/plans/2026-07-26-prompt-workbench.md) |
 | Work on this repo as an agent | [`../AGENTS.md`](../AGENTS.md) |
 
 ## How these differ

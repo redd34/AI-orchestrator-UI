@@ -6,12 +6,18 @@ Claude Code and Codex CLIs as interchangeable agents.
 
 ## Read first
 
-1. `docs/ARCHITECTURE.md` — how the system works as built, including the four LangGraph rules
-   you will break if you skip it. Start here.
-2. `docs/superpowers/plans/2026-07-25-agent-orchestra.md` — the implementation plan. Find your
-   task, read its **Files** and **Interfaces** blocks, and the per-wave "as built" sections
-   (they supersede earlier code blocks where they differ).
-3. `src/orchestra/schemas.py` — every shared type. This is the contract.
+1. `docs/ONBOARDING.md` — get it running, and the environment facts that have cost people
+   time. Fifteen minutes, and it will save you more than that.
+2. `docs/ARCHITECTURE.md` — how the system works as built, including the four LangGraph rules
+   you will break if you skip it.
+3. **Your plan.** There is more than one, so take the one your task came from and ignore the
+   others. Find your task, read its **Files** and **Interfaces** blocks, and the per-wave
+   "as built" sections (they supersede earlier code blocks where they differ).
+   - `docs/superpowers/plans/2026-07-25-agent-orchestra.md` — the core orchestrator
+   - `docs/superpowers/plans/2026-07-25-web-ui.md` — the web UI
+   - `docs/superpowers/plans/2026-07-26-prompt-workbench.md` — the prompt workbench and the
+     run-wide skip-investigation switch
+4. `src/orchestra/schemas.py` — every shared type. This is the contract.
 
 Also available: `docs/DECISIONS.md` (why things are this way — read before overturning something
 that looks arbitrary), `docs/TROUBLESHOOTING.md` (symptom-first; every entry is a failure that
@@ -49,6 +55,8 @@ These come from how LangGraph actually behaves and are the four ways this codeba
 TDD, in this order, per the plan's steps: write the failing test → run it and confirm it fails
 for the right reason → write the minimal implementation → run it and confirm it passes → commit.
 
+- **The baseline is `355 passed, 1 deselected`.** Your task is done when that count has gone
+  *up* and nothing has gone red. A falling count means you deleted or weakened a test.
 - **Graph tests never spawn a real agent.** Use `StubRunner` from `orchestra.runners.base`. It
   returns scripted responses and raises a clear error if the graph loops more times than the
   test scripted for.
