@@ -294,6 +294,40 @@ def test_work_items_indexed_by_run_id(store):
     assert ("run_id",) in indexed
 
 
+def test_delete_run_removes_the_run_and_its_items(store):
+    store.upsert_run(run_id="r1", goal="g", target_repo="/tmp/x", base_ref="main", status="done")
+    store.upsert_item(item_id="i1", run_id="r1", status="done")
+    store.upsert_item(item_id="i2", run_id="r1", status="done")
+
+    assert store.delete_run("r1") == 2
+
+    assert store.get_run("r1") is None
+    assert store.list_items("r1") == []
+    assert store.list_runs() == []
+
+
+def test_delete_run_leaves_other_runs_alone(store):
+    for rid in ("r1", "r2"):
+        store.upsert_run(run_id=rid, goal="g", target_repo="/tmp/x", base_ref="main", status="done")
+        store.upsert_item(item_id="shared", run_id=rid, status="done")
+
+    store.delete_run("r1")
+
+    assert store.get_run("r2") is not None
+    assert [i["item_id"] for i in store.list_items("r2")] == ["shared"]
+
+
+def test_delete_run_on_an_unknown_run_is_a_no_op(store):
+    assert store.delete_run("nope") == 0
+
+
+def test_delete_run_removes_orphan_items_with_no_run_row(store):
+    """Partial state: a crashed run can leave item rows behind without a run row."""
+    store.upsert_item(item_id="i1", run_id="r1", status="running")
+    assert store.delete_run("r1") == 1
+    assert store.list_items("r1") == []
+
+
 def test_store_reopens_existing_database(tmp_path):
     db = tmp_path / "registry.db"
     first = Store(db)

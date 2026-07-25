@@ -13,7 +13,14 @@ from pathlib import Path
 
 import pytest
 
-from orchestra.workspace import Worktree, capture_diff, ensure_worktree, remove_worktree
+from orchestra.workspace import (
+    Worktree,
+    capture_diff,
+    ensure_worktree,
+    purge_item,
+    remove_worktree,
+    reset_worktree,
+)
 
 
 def _run(cwd: Path, *args: str) -> str:
@@ -233,3 +240,173 @@ def test_remove_worktree_keeps_the_main_checkout(repo: Path, runs_root: Path) ->
     remove_worktree(wt, repo)
     assert (repo / "a.txt").read_text() == "hello\n"
     assert _worktree_paths(repo) == [str(repo.resolve())]
+
+
+# --- reset -------------------------------------------------------------------------
+
+
+def test_reset_discards_modified_and_untracked_files(repo: Path, runs_root: Path) -> None:
+    wt = ensure_worktree(repo, "r1", "item-1", "main", runs_root)
+    (wt.path / "a.txt").write_text("the agent broke this\n")
+    (wt.path / "junk.txt").write_text("scratch\n")
+    (wt.path / "sub").mkdir()
+    (wt.path / "sub" / "deep.txt").write_text("nested scratch\n")
+
+    reset_worktree(wt, "main")
+
+    assert (wt.path / "a.txt").read_text() == "hello\n"
+    assert not (wt.path / "junk.txt").exists()
+    assert not (wt.path / "sub").exists()
+
+
+def test_reset_discards_committed_work_back_to_base_ref(repo: Path, runs_root: Path) -> None:
+    wt = ensure_worktree(repo, "r1", "item-1", "main", runs_root)
+    base = _run(repo, "rev-parse", "main").strip()
+    (wt.path / "feature.txt").write_text("shipped\n")
+    _commit_in(wt, "agent work")
+    assert _run(wt.path, "rev-parse", "HEAD").strip() != base
+
+    reset_worktree(wt, "main")
+
+    assert _run(wt.path, "rev-parse", "HEAD").strip() == base
+    assert not (wt.path / "feature.txt").exists()
+    assert capture_diff(wt, "main") == ""
+
+
+def test_reset_is_a_no_op_on_a_clean_worktree(repo: Path, runs_root: Path) -> None:
+    wt = ensure_worktree(repo, "r1", "item-1", "main", runs_root)
+    head = _run(wt.path, "rev-parse", "HEAD").strip()
+
+    reset_worktree(wt, "main")
+    reset_worktree(wt, "main")
+
+    assert _run(wt.path, "rev-parse", "HEAD").strip() == head
+    assert (wt.path / "a.txt").read_text() == "hello\n"
+
+
+def test_reset_keeps_gitignored_files(repo: Path, runs_root: Path) -> None:
+    """`git clean -fdx` would take these; the user may well care about a .env or a venv."""
+    (repo / ".gitignore").write_text("secrets.env\n")
+    _run(repo, "add", "-A")
+    _run(repo, "-c", "user.email=t@t.t", "-c", "user.name=t", "commit", "-m", "ignore")
+    wt = ensure_worktree(repo, "r1", "item-1", "main", runs_root)
+    (wt.path / "secrets.env").write_text("TOKEN=1\n")
+
+    reset_worktree(wt, "main")
+
+    assert (wt.path / "secrets.env").read_text() == "TOKEN=1\n"
+
+
+def test_reset_leaves_the_target_repo_alone(repo: Path, runs_root: Path) -> None:
+    wt = ensure_worktree(repo, "r1", "item-1", "main", runs_root)
+    (repo / "user_scratch.txt").write_text("mine\n")
+    (wt.path / "a.txt").write_text("changed\n")
+
+    reset_worktree(wt, "main")
+
+    assert (repo / "user_scratch.txt").read_text() == "mine\n"
+
+
+# --- purge -------------------------------------------------------------------------
+
+
+def test_purge_item_removes_the_worktree_and_the_branch(repo: Path, runs_root: Path) -> None:
+    wt = ensure_worktree(repo, "r1", "item-1", "main", runs_root)
+
+    did = purge_item(runs_root, "r1", "item-1", repo)
+
+    assert not wt.path.exists()
+    assert _worktree_paths(repo) == [str(repo.resolve())]
+    assert "orchestra/r1/item-1" not in _run(repo, "branch", "--list")
+    assert any("worktree" in line for line in did)
+    assert any("orchestra/r1/item-1" in line for line in did)
+
+
+def test_purge_item_keeps_the_branch_when_asked(repo: Path, runs_root: Path) -> None:
+    wt = ensure_worktree(repo, "r1", "item-1", "main", runs_root)
+    (wt.path / "feature.txt").write_text("shipped\n")
+    _commit_in(wt, "agent work")
+
+    purge_item(runs_root, "r1", "item-1", repo, keep_branch=True)
+
+    assert not wt.path.exists()
+    assert "orchestra/r1/item-1" in _run(repo, "branch", "--list")
+
+
+def test_purge_item_survives_a_hand_deleted_worktree_directory(repo: Path, runs_root: Path) -> None:
+    """Verified with real git: after `rm -rf` the repo still lists the worktree as
+    `prunable`, and `git branch -D` refuses with "used by worktree" until it is pruned."""
+    wt = ensure_worktree(repo, "r1", "item-1", "main", runs_root)
+    shutil.rmtree(wt.path)
+
+    purge_item(runs_root, "r1", "item-1", repo)
+
+    assert _worktree_paths(repo) == [str(repo.resolve())]
+    assert "orchestra/r1/item-1" not in _run(repo, "branch", "--list")
+
+
+def test_purge_item_is_idempotent(repo: Path, runs_root: Path) -> None:
+    ensure_worktree(repo, "r1", "item-1", "main", runs_root)
+    purge_item(runs_root, "r1", "item-1", repo)
+    did = purge_item(runs_root, "r1", "item-1", repo)
+    assert did, "a second purge still reports what it found"
+    assert _worktree_paths(repo) == [str(repo.resolve())]
+
+
+def test_purge_item_on_an_item_that_never_existed(repo: Path, runs_root: Path) -> None:
+    did = purge_item(runs_root, "r1", "ghost", repo)
+    assert did
+    assert _worktree_paths(repo) == [str(repo.resolve())]
+
+
+def test_purge_item_leaves_other_items_alone(repo: Path, runs_root: Path) -> None:
+    one = ensure_worktree(repo, "r1", "item-1", "main", runs_root)
+    two = ensure_worktree(repo, "r1", "item-2", "main", runs_root)
+
+    purge_item(runs_root, "r1", "item-1", repo)
+
+    assert not one.path.exists()
+    assert two.path.is_dir()
+    assert "orchestra/r1/item-2" in _run(repo, "branch", "--list")
+
+
+def test_purge_item_reports_rather_than_raises_when_the_repo_is_gone(
+    repo: Path, runs_root: Path, tmp_path: Path
+) -> None:
+    ensure_worktree(repo, "r1", "item-1", "main", runs_root)
+    did = purge_item(runs_root, "r1", "item-1", tmp_path / "vanished-repo")
+    assert did, "cleanup over partial state must report, not explode"
+
+
+def test_commit_worktree_commits_everything_and_is_idempotent(repo, tmp_path):
+    """No prompt asks an agent to commit, so without this the branch tip stays at
+    base_ref and deleting the worktree destroys the entire change."""
+    from orchestra.workspace import commit_worktree, ensure_worktree
+
+    wt = ensure_worktree(repo, "r-c", "i-c", "main", tmp_path / "runs")
+    before = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=wt.path, capture_output=True, text=True
+    ).stdout.strip()
+
+    (wt.path / "added.py").write_text("x = 1\n")
+    (wt.path / "a.txt").write_text("changed\n")
+    assert commit_worktree(wt, "i-c: do the thing") is True
+
+    after = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=wt.path, capture_output=True, text=True
+    ).stdout.strip()
+    assert after != before, "the branch tip did not move"
+    assert not subprocess.run(
+        ["git", "status", "--porcelain"], cwd=wt.path, capture_output=True, text=True
+    ).stdout.strip(), "the worktree is still dirty after committing"
+    # The whole point: the work survives losing the worktree.
+    names = subprocess.run(
+        ["git", "show", "--name-only", "--format=", "HEAD"],
+        cwd=wt.path,
+        capture_output=True,
+        text=True,
+    ).stdout.split()
+    assert "added.py" in names and "a.txt" in names
+
+    # finalize re-runs on replay, so a second call must be a no-op rather than an error.
+    assert commit_worktree(wt, "i-c: do the thing") is False

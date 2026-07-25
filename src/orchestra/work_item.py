@@ -16,6 +16,7 @@ of them is a rule from the design spec §7 rather than a preference:
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal
@@ -29,6 +30,7 @@ from orchestra.prompts.loader import render
 from orchestra.runners.base import BaseRunner
 from orchestra.runners.claude_code import ClaudeRunner
 from orchestra.runners.codex import CodexRunner
+from orchestra.runners.cursor import CursorRunner
 from orchestra.schemas import (
     DEFAULT_MAX_ITERATIONS,
     AgentSpec,
@@ -38,12 +40,21 @@ from orchestra.schemas import (
     WorkItemState,
 )
 from orchestra.store import Store
-from orchestra.workspace import Worktree, capture_diff, ensure_worktree, worktree_path
+from orchestra.workspace import (
+    Worktree,
+    capture_diff,
+    commit_worktree,
+    ensure_worktree,
+    worktree_path,
+)
+
+log = logging.getLogger(__name__)
 
 RUNNERS: dict[str, type[BaseRunner]] = {
     "claude": ClaudeRunner,
     "codex": CodexRunner,
-}  # add "cursor": CursorRunner when the appendix task is done
+    "cursor": CursorRunner,
+}
 
 
 def _default_runner_factory(spec: AgentSpec) -> BaseRunner:
@@ -57,6 +68,38 @@ def _item_dir(state: WorkItemState) -> Path:
     # Derived from workspace.worktree_path so the artifact directory and the worktree
     # agree on the resolved runs_root — comparing the two as strings otherwise fails.
     return worktree_path(Path(state["runs_root"]), state["run_id"], state["item"]["item_id"]).parent
+
+
+def _consume_control(state: WorkItemState, role: str, iteration: int) -> bool:
+    """True if a kill marker aimed at *this* invocation was present, removing it.
+
+    Call this only once a call has already failed. Consuming it here is what makes a
+    deliberate kill pause the item exactly once, while timeouts and crashes keep costing
+    a normal loop iteration; consuming it on a *successful* call would let a marker
+    written mid-run evaporate against the wrong stage.
+
+    The role/iteration check is what stops an *orphaned* marker — one whose agent
+    finished before the signal landed — from lying in wait and dressing up some later,
+    unrelated timeout as a deliberate kill. A marker naming a different invocation is
+    stale by definition, so it is removed and ignored.
+    """
+    marker = _item_dir(state) / "control.json"
+    if not marker.exists():
+        return False
+    try:
+        payload = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        payload = {}
+    marker.unlink(missing_ok=True)
+    if not isinstance(payload, dict):
+        return False
+    # An unscoped marker (hand-written, or from an older server) still counts: only a
+    # marker that names a *different* invocation is rejected.
+    aimed_role = payload.get("role")
+    aimed_iteration = payload.get("iteration")
+    if aimed_role is not None and aimed_role != role:
+        return False
+    return not (aimed_iteration is not None and int(aimed_iteration) != int(iteration))
 
 
 def _max_iterations(state: WorkItemState) -> int:
@@ -130,6 +173,11 @@ def _ctx(
             "investigation": str(d / f"investigation.v{inv_iteration}.md"),
             "diff": str(d / f"diff.v{impl_iteration}.patch"),
             "out": str(d / out_name),
+            # The previous round's report, so a rejected investigator revises instead of
+            # re-reading the whole repository cold. Empty on the first round.
+            "prior_investigation": (
+                str(d / f"investigation.v{inv_iteration - 1}.md") if inv_iteration > 1 else ""
+            ),
         },
         "prior_verdict": _prior_verdict(state),
     }
@@ -181,7 +229,22 @@ def build_work_item_graph(
             override=state.get("prompt_overrides", {}).get(role),
         )
         cwd = Path(state.get("worktree_path") or state["target_repo"])
-        return factory(spec).run(spec, bundle, cwd, expect_json=expect_json)
+        log_prefix = _item_dir(state) / "logs" / f"{role}.v{iteration}"
+        return factory(spec).run(
+            spec,
+            bundle,
+            cwd,
+            expect_json=expect_json,
+            log_prefix=log_prefix,
+            meta={
+                "role": role,
+                "iteration": iteration,
+                "vendor": spec.vendor,
+                "model": spec.model,
+                "effort": spec.effort,
+                "sandbox": spec.sandbox,
+            },
+        )
 
     def _write_report(state: WorkItemState, name: str, result: RunnerResult) -> None:
         """Persist a producer's stdout as its artifact.
@@ -273,10 +336,13 @@ def build_work_item_graph(
             expect_json=False,
         )
         _write_report(state, name, result)
+        # `not result.ok` first: the marker must survive a stage that succeeded.
+        interrupted = not result.ok and _consume_control(state, "investigate", it)
         update = {
             "investigation_iteration": it,
             "phase": "investigation",
             "status": "investigating",
+            "interrupted": interrupted,
             "artifacts": [_artifact(state, "investigate", it, name, "report", result.ok)],
         }
         return _persist(state, config, update)
@@ -297,10 +363,12 @@ def build_work_item_graph(
         (_item_dir(state) / name).write_text(json.dumps(verdict, indent=2), encoding="utf-8")
 
         status = _review_status(state, "investigation", it, verdict, "investigating")
+        interrupted = not result.ok and _consume_control(state, "investigation_review", it)
 
         update = {
             "last_verdict": verdict,
             "status": status,
+            "interrupted": interrupted,
             "artifacts": [_artifact(state, "investigation_review", it, name, "verdict", result.ok)],
         }
         return _persist(state, config, update)
@@ -313,7 +381,7 @@ def build_work_item_graph(
             "implement",
             iteration=it,
             out_name=f"implementation.v{it}.md",
-            inv_iteration=state["investigation_iteration"],
+            inv_iteration=state.get("investigation_iteration") or 0,
             impl_iteration=it,
             expect_json=False,
         )
@@ -321,10 +389,12 @@ def build_work_item_graph(
         wt = Worktree(path=Path(state["worktree_path"]), branch=state["branch"])
         (_item_dir(state) / name).write_text(capture_diff(wt, state["base_ref"]), encoding="utf-8")
 
+        interrupted = not result.ok and _consume_control(state, "implement", it)
         update = {
             "implementation_iteration": it,
             "phase": "implementation",
             "status": "implementing",
+            "interrupted": interrupted,
             "artifacts": [_artifact(state, "implement", it, name, "diff", result.ok)],
         }
         return _persist(state, config, update)
@@ -337,17 +407,19 @@ def build_work_item_graph(
             "code_review",
             iteration=it,
             out_name=name,
-            inv_iteration=state["investigation_iteration"],
+            inv_iteration=state.get("investigation_iteration") or 0,
             impl_iteration=it,
         )
         verdict = _verdict_of(result)
         (_item_dir(state) / name).write_text(json.dumps(verdict, indent=2), encoding="utf-8")
 
         status = _review_status(state, "final", it, verdict, "implementing")
+        interrupted = not result.ok and _consume_control(state, "code_review", it)
 
         update = {
             "last_verdict": verdict,
             "status": status,
+            "interrupted": interrupted,
             "artifacts": [_artifact(state, "code_review", it, name, "verdict", result.ok)],
         }
         return _persist(state, config, update)
@@ -397,6 +469,72 @@ def build_work_item_graph(
             _persist(state, config, update)
             return Command(update=update, goto=END)
         return Command(goto="finalize")
+
+    def killed_investigation(
+        state: WorkItemState, config: RunnableConfig
+    ) -> Command[Literal["investigate", "implement", "gate_investigation", "__end__"]]:
+        # interrupt() FIRST — this node re-runs from the top on resume.
+        decision, _ = _resume(
+            interrupt(
+                {
+                    "kind": "killed",
+                    "phase": "investigation",
+                    "iteration": state.get("investigation_iteration", 0),
+                    "artifacts": state.get("artifacts", []),
+                    "options": ["retry", "skip", "abort"],
+                }
+            )
+        )
+        if decision == "abort":
+            update = {"status": "aborted", "interrupted": False}
+            _persist(state, config, update)
+            return Command(update=update, goto=END)
+        if decision == "skip":
+            # skip advances past the *stage*, not past a human gate the run configured.
+            if "investigation" in state.get("gates", []):
+                update = {"interrupted": False, "status": "awaiting_gate"}
+                _persist(state, config, update)
+                return Command(update=update, goto="gate_investigation")
+            update = {
+                "interrupted": False,
+                "phase": "implementation",
+                "status": "implementing",
+            }
+            _persist(state, config, update)
+            return Command(update=update, goto="implement")
+        update = {"interrupted": False, "status": "investigating"}
+        _persist(state, config, update)
+        return Command(update=update, goto="investigate")
+
+    def killed_implementation(
+        state: WorkItemState, config: RunnableConfig
+    ) -> Command[Literal["implement", "gate_final", "finalize", "__end__"]]:
+        decision, _ = _resume(
+            interrupt(
+                {
+                    "kind": "killed",
+                    "phase": "implementation",
+                    "iteration": state.get("implementation_iteration", 0),
+                    "artifacts": state.get("artifacts", []),
+                    "options": ["retry", "skip", "abort"],
+                }
+            )
+        )
+        if decision == "abort":
+            update = {"status": "aborted", "interrupted": False}
+            _persist(state, config, update)
+            return Command(update=update, goto=END)
+        if decision == "skip":
+            if "final" in state.get("gates", []):
+                update = {"interrupted": False, "status": "awaiting_gate"}
+                _persist(state, config, update)
+                return Command(update=update, goto="gate_final")
+            update = {"interrupted": False}
+            _persist(state, config, update)
+            return Command(update=update, goto="finalize")
+        update = {"interrupted": False, "status": "implementing"}
+        _persist(state, config, update)
+        return Command(update=update, goto="implement")
 
     def exhausted_investigation(
         state: WorkItemState, config: RunnableConfig
@@ -457,13 +595,48 @@ def build_work_item_graph(
         return Command(goto="finalize")
 
     def finalize(state: WorkItemState, config: RunnableConfig) -> dict:
+        """Commit the accepted work, then mark the item done.
+
+        Committing here rather than asking the agent to do it keeps the orchestrator the
+        only writer of history, the same way it already owns branches and artifact paths.
+        Until this existed the branch tip stayed at `base_ref` and the whole change lived
+        as uncommitted worktree state, so `git merge` did nothing and deleting the
+        worktree destroyed the work.
+
+        A failure to commit must not fail the item: the change is still on disk and the
+        diff artifact still records it, which is strictly better than a `failed` row.
+        """
+        item = state["item"]
+        if state.get("worktree_path") and state.get("branch"):
+            wt = Worktree(path=Path(state["worktree_path"]), branch=state["branch"])
+            message = f"{item['item_id']}: {item.get('title') or 'orchestra work item'}"
+            try:
+                commit_worktree(wt, message)
+            except (RuntimeError, OSError) as exc:
+                log.warning("could not commit %s: %s", item["item_id"], exc)
         return _persist(state, config, {"status": "done", "phase": "done"})
 
     # ---- routers -------------------------------------------------------
 
+    def after_investigate(
+        state: WorkItemState,
+    ) -> Literal["killed_investigation", "investigation_review"]:
+        return "killed_investigation" if state.get("interrupted") else "investigation_review"
+
+    def after_implement(state: WorkItemState) -> Literal["killed_implementation", "code_review"]:
+        return "killed_implementation" if state.get("interrupted") else "code_review"
+
     def after_investigation_review(
         state: WorkItemState,
-    ) -> Literal["investigate", "gate_investigation", "implement", "exhausted_investigation"]:
+    ) -> Literal[
+        "investigate",
+        "gate_investigation",
+        "implement",
+        "exhausted_investigation",
+        "killed_investigation",
+    ]:
+        if state.get("interrupted"):
+            return "killed_investigation"
         verdict = Verdict(**state["last_verdict"])
         if verdict.advances:
             if "investigation" in state.get("gates", []):
@@ -475,7 +648,15 @@ def build_work_item_graph(
 
     def after_code_review(
         state: WorkItemState,
-    ) -> Literal["implement", "gate_final", "finalize", "exhausted_implementation"]:
+    ) -> Literal[
+        "implement",
+        "gate_final",
+        "finalize",
+        "exhausted_implementation",
+        "killed_implementation",
+    ]:
+        if state.get("interrupted"):
+            return "killed_implementation"
         verdict = Verdict(**state["last_verdict"])
         if verdict.advances:
             return "gate_final" if "final" in state.get("gates", []) else "finalize"
@@ -492,10 +673,21 @@ def build_work_item_graph(
         """
         if state.get("status") in {"done", "aborted"} or state.get("phase") == "done":
             return END
+        if state.get("interrupted"):
+            # The human never answered the kill; replaying the stage would spend a
+            # second agent call to ask the same question.
+            return (
+                "killed_implementation"
+                if state.get("phase") == "implementation"
+                else "killed_investigation"
+            )
         if state.get("phase") == "implementation":
             if not state.get("implementation_iteration") or not state.get("last_verdict"):
                 return "implement"
             return after_code_review(state)
+        if state["item"].get("skip_investigation") and not state.get("investigation_iteration"):
+            # phase is still "investigation" on a fresh thread; implement() sets it.
+            return "implement"
         if not state.get("investigation_iteration") or not state.get("last_verdict"):
             return "investigate"
         return after_investigation_review(state)
@@ -513,6 +705,8 @@ def build_work_item_graph(
         .add_node("code_review", code_review)
         .add_node("gate_final", gate_final)
         .add_node("exhausted_implementation", exhausted_implementation)
+        .add_node("killed_investigation", killed_investigation)
+        .add_node("killed_implementation", killed_implementation)
         .add_node("finalize", finalize)
         .add_edge(START, "setup_worktree")
         .add_conditional_edges(
@@ -526,20 +720,38 @@ def build_work_item_graph(
                 "gate_final",
                 "exhausted_implementation",
                 "finalize",
+                "killed_investigation",
+                "killed_implementation",
                 END,
             ],
         )
-        .add_edge("investigate", "investigation_review")
+        .add_conditional_edges(
+            "investigate", after_investigate, ["killed_investigation", "investigation_review"]
+        )
         .add_conditional_edges(
             "investigation_review",
             after_investigation_review,
-            ["investigate", "gate_investigation", "implement", "exhausted_investigation"],
+            [
+                "investigate",
+                "gate_investigation",
+                "implement",
+                "exhausted_investigation",
+                "killed_investigation",
+            ],
         )
-        .add_edge("implement", "code_review")
+        .add_conditional_edges(
+            "implement", after_implement, ["killed_implementation", "code_review"]
+        )
         .add_conditional_edges(
             "code_review",
             after_code_review,
-            ["implement", "gate_final", "finalize", "exhausted_implementation"],
+            [
+                "implement",
+                "gate_final",
+                "finalize",
+                "exhausted_implementation",
+                "killed_implementation",
+            ],
         )
         .add_edge("finalize", END)
     )

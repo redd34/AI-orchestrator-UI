@@ -42,7 +42,10 @@ class AgentSpec(BaseModel):
     model: str | None = None
     effort: Effort = "high"
     sandbox: Sandbox = "read-only"
-    timeout_s: int = 600
+    # None, not 600: a concrete default here is truthy, so it shadowed the effort
+    # table in BaseRunner.run and every xhigh reviewer silently got 600s instead of
+    # the 1200s its effort asks for — then died mid-review and cost a loop iteration.
+    timeout_s: int | None = None
 
 
 class PromptBundle(BaseModel):
@@ -103,6 +106,9 @@ class WorkItem(BaseModel):
     title: str
     description: str
     acceptance: list[str] = Field(default_factory=list)
+    # Easy tasks: run implement ⇄ code_review only. The investigation gate never fires
+    # for such an item because the investigation loop never runs.
+    skip_investigation: bool = False
 
 
 class RunnerResult(BaseModel):
@@ -155,6 +161,9 @@ class WorkItemState(TypedDict, total=False):
     # the last write wins and earlier iterations vanish.
     artifacts: Annotated[list[dict], operator.add]
     last_verdict: dict | None
+    # Set only when a node observed a failed call *and* a kill marker: the routers send
+    # such an item to a killed_* pause instead of looping. Cleared by that node's exit.
+    interrupted: bool
     status: ItemStatus
 
 
@@ -177,6 +186,11 @@ class RunState(TypedDict, total=False):
     # Keyed by item_id: the decision that resumes a child paused at one of its own gates.
     # Consumed by the parent on use, so a stale answer never clears the next gate.
     resume_decisions: dict[str, Any]
+    # item_id -> the error that killed it. A node that *raises* never commits its state
+    # update, so the child's iteration counter does not advance and `max_iterations`
+    # can never fire: without this the item would be re-driven — and re-paid for — by
+    # every later parent pass, forever. Cleared by sending that item any decision.
+    failed_items: dict[str, str]
     results: Annotated[list[dict], operator.add]
 
 

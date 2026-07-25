@@ -10,12 +10,17 @@ so a bad invocation costs one loop iteration instead of killing the whole run.
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
+import signal
 import subprocess
 import tempfile
+import threading
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import ClassVar
 
@@ -30,6 +35,34 @@ EFFORT_TIMEOUTS: dict[str, int] = {
     "xhigh": 1200,
     "max": 1800,
 }
+
+
+# How long to wait for the output-reader threads after the agent process is gone.
+# A descendant holding the pipe open is not this call's problem.
+_DRAIN_GRACE_S = 10
+# How long a killed process tree gets to be reaped before we stop caring.
+_REAP_GRACE_S = 10
+
+
+def _kill_tree(proc: subprocess.Popen) -> int:
+    """SIGKILL the agent's whole process group and reap it.
+
+    Killing `proc` alone leaves the helpers an agent CLI spawns — MCP servers, language
+    servers, node daemons — running and still holding the stdout pipe. The agent is in
+    its own session (`start_new_session`), so its pgid is its pid and the group can
+    never contain the orchestrator.
+    """
+    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+        # The guard matters: if this pid were somehow not a group leader, its group
+        # would be the orchestrator's own, and killpg would take down the run.
+        if os.getpgid(proc.pid) == proc.pid:
+            os.killpg(proc.pid, signal.SIGKILL)
+    with contextlib.suppress(OSError):
+        proc.kill()
+    try:
+        return proc.wait(timeout=_REAP_GRACE_S)
+    except subprocess.TimeoutExpired:  # unreapable; report it rather than block
+        return -1
 
 
 class RunnerError(RuntimeError):
@@ -127,32 +160,42 @@ class BaseRunner(ABC):
         cwd: Path,
         *,
         expect_json: bool = True,
+        log_prefix: Path | None = None,
+        meta: dict | None = None,
     ) -> RunnerResult:
         timeout = spec.timeout_s or EFFORT_TIMEOUTS.get(spec.effort, 600)
         started = time.monotonic()
 
         with tempfile.TemporaryDirectory(prefix="orchestra-") as td:
             argv = self.build_argv(spec, bundle, Path(cwd), Path(td))
+
+            # NOT with_suffix(): "investigate.v1".with_suffix(".log") is "investigate.log",
+            # which silently collides every iteration into one file.
+            log_path = Path(str(log_prefix) + ".log") if log_prefix else None
+            meta_path = Path(str(log_prefix) + ".meta.json") if log_prefix else None
+            if log_prefix is not None:
+                log_prefix.parent.mkdir(parents=True, exist_ok=True)
+                Path(str(log_prefix) + ".prompt.md").write_text(
+                    f"# System\n\n{bundle.system}\n\n# User\n\n{bundle.user}\n",
+                    encoding="utf-8",
+                )
+
             try:
-                proc = subprocess.run(
+                proc = subprocess.Popen(
                     argv,
                     cwd=str(cwd),
-                    capture_output=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
                     text=True,
-                    timeout=timeout,
                     # Required: `codex exec` reads stdin even when the prompt is
                     # positional, and blocks forever if stdin is neither a TTY nor
                     # closed. Symptom is zero bytes of output and zero CPU.
                     stdin=subprocess.DEVNULL,
-                    check=False,
-                )
-            except subprocess.TimeoutExpired:
-                return RunnerResult(
-                    ok=False,
-                    raw_stdout="",
-                    error=f"timeout after {timeout}s",
-                    duration_s=time.monotonic() - started,
-                    exit_code=-1,
+                    # Its own session, so the agent's pgid is its pid. That is what
+                    # makes signalling the *group* safe — it can never reach the
+                    # orchestrator — and killing the group is the only way to stop the
+                    # helpers agent CLIs spawn (MCP servers, language servers).
+                    start_new_session=True,
                 )
             except FileNotFoundError as exc:
                 return RunnerResult(
@@ -162,31 +205,105 @@ class BaseRunner(ABC):
                     duration_s=time.monotonic() - started,
                     exit_code=-1,
                 )
+            except OSError as exc:
+                return RunnerResult(
+                    ok=False,
+                    raw_stdout="",
+                    error=f"could not spawn {argv[0]!r}: {exc}",
+                    duration_s=time.monotonic() - started,
+                    exit_code=-1,
+                )
+
+            # Written twice: now (so a viewer can show "running", and knows which pid
+            # to kill) and again on exit with the outcome.
+            meta_out: dict = {
+                **(meta or {}),
+                "pid": proc.pid,
+                "argv": argv,
+                "started_at": datetime.now(UTC).isoformat(),
+                "finished_at": None,
+                "exit_code": None,
+            }
+            if meta_path is not None:
+                meta_path.write_text(json.dumps(meta_out, indent=2), encoding="utf-8")
+
+            chunks: list[str] = []
+            stderr_lines: list[str] = []
+            # buffering=1 = line-buffered: a tail must see output within a second
+            # of the agent producing it.
+            log_file = log_path.open("w", buffering=1, encoding="utf-8") if log_path else None
+
+            def _pump_stdout() -> None:
+                for line in proc.stdout:  # type: ignore[union-attr]
+                    chunks.append(line)
+                    if log_file:
+                        log_file.write(line)
+
+            reader = threading.Thread(target=_pump_stdout, daemon=True)
+            reader.start()
+            drain = threading.Thread(target=lambda: stderr_lines.extend(proc.stderr), daemon=True)
+            drain.start()
+
+            # Wait on the *process*, never on the pipe. A helper the agent spawned
+            # inherits stdout and holds it open long after the agent itself is gone, so
+            # reading to EOF is unbounded — that is what made both the timeout and the
+            # UI's kill button unenforceable.
+            timed_out = False
+            try:
+                exit_code = proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                exit_code = _kill_tree(proc)
+            except BaseException:  # Ctrl-C must not leave an agent tree running
+                _kill_tree(proc)
+                raise
+            finally:
+                # Bounded joins: whatever the descendants are doing with the pipe is no
+                # longer this call's problem. Losing a trailing line beats hanging.
+                reader.join(timeout=_DRAIN_GRACE_S)
+                drain.join(timeout=_DRAIN_GRACE_S)
+                if log_file:
+                    for line in list(stderr_lines):
+                        log_file.write(f"[stderr] {line}")
+                    log_file.close()
+
+            if meta_path is not None:
+                meta_out["finished_at"] = datetime.now(UTC).isoformat()
+                meta_out["exit_code"] = exit_code
+                meta_path.write_text(json.dumps(meta_out, indent=2), encoding="utf-8")
 
         elapsed = time.monotonic() - started
+        stdout = "".join(chunks)
+        stderr = "".join(stderr_lines)
 
-        if proc.returncode != 0:
+        if timed_out:
             return RunnerResult(
                 ok=False,
-                raw_stdout=proc.stdout,
-                error=f"exit {proc.returncode}: {proc.stderr[-2000:].strip()}",
+                raw_stdout=stdout,
+                error=f"timeout after {timeout}s",
                 duration_s=elapsed,
-                exit_code=proc.returncode,
+                exit_code=-1,
             )
-
+        if exit_code != 0:
+            return RunnerResult(
+                ok=False,
+                raw_stdout=stdout,
+                error=f"exit {exit_code}: {stderr[-2000:].strip()}",
+                duration_s=elapsed,
+                exit_code=exit_code,
+            )
         if not expect_json:
-            return RunnerResult(ok=True, raw_stdout=proc.stdout, duration_s=elapsed)
+            return RunnerResult(ok=True, raw_stdout=stdout, duration_s=elapsed)
 
-        parsed = extract_json(proc.stdout)
+        parsed = extract_json(stdout)
         if parsed is None:
             return RunnerResult(
                 ok=False,
-                raw_stdout=proc.stdout,
+                raw_stdout=stdout,
                 error="failed to parse a JSON object from agent stdout",
                 duration_s=elapsed,
             )
-
-        return RunnerResult(ok=True, raw_stdout=proc.stdout, parsed=parsed, duration_s=elapsed)
+        return RunnerResult(ok=True, raw_stdout=stdout, parsed=parsed, duration_s=elapsed)
 
 
 class StubRunner(BaseRunner):
@@ -213,6 +330,8 @@ class StubRunner(BaseRunner):
         cwd: Path,
         *,
         expect_json: bool = True,
+        log_prefix: Path | None = None,
+        meta: dict | None = None,
     ) -> RunnerResult:
         if self.call_count >= len(self.responses):
             raise RunnerError(
@@ -222,4 +341,8 @@ class StubRunner(BaseRunner):
         payload = self.responses[self.call_count]
         self.call_count += 1
         self.calls.append(RecordedCall(spec=spec, bundle=bundle, cwd=Path(cwd)))
+        # A scripted failure: what a killed, crashed or timed-out agent looks like to a
+        # node. Tests of the kill seam need one that ok=True responses cannot express.
+        if "__error__" in payload:
+            return RunnerResult(ok=False, raw_stdout="", error=str(payload["__error__"]))
         return RunnerResult(ok=True, raw_stdout=json.dumps(payload), parsed=payload)

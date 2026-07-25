@@ -11,6 +11,7 @@ from langgraph.types import Command
 from orchestra.runners.base import BaseRunner, RecordedCall, RunnerError, StubRunner
 from orchestra.runners.claude_code import ClaudeRunner
 from orchestra.runners.codex import CodexRunner
+from orchestra.runners.cursor import CursorRunner
 from orchestra.schemas import AgentSpec, RunnerResult
 from orchestra.store import Store
 from orchestra.work_item import RUNNERS, _default_runner_factory, build_work_item_graph
@@ -56,7 +57,9 @@ class ScriptedRunner(BaseRunner):
     def build_argv(self, spec, bundle, cwd, tmpdir):
         raise RunnerError("ScriptedRunner does not spawn processes")
 
-    def run(self, spec, bundle, cwd, *, expect_json=True) -> RunnerResult:
+    def run(
+        self, spec, bundle, cwd, *, expect_json=True, log_prefix=None, meta=None
+    ) -> RunnerResult:
         if not self.results:
             raise RunnerError("ScriptedRunner exhausted — the graph looped further than scripted")
         self.calls.append(RecordedCall(spec=spec, bundle=bundle, cwd=Path(cwd)))
@@ -124,7 +127,11 @@ def _names(result):
 
 
 def test_runners_map_covers_the_implemented_vendors_only():
-    assert dict(RUNNERS) == {"claude": ClaudeRunner, "codex": CodexRunner}
+    assert dict(RUNNERS) == {
+        "claude": ClaudeRunner,
+        "codex": CodexRunner,
+        "cursor": CursorRunner,
+    }
 
 
 def test_default_runner_factory_builds_the_matching_runner():
@@ -132,9 +139,15 @@ def test_default_runner_factory_builds_the_matching_runner():
     assert isinstance(_default_runner_factory(AgentSpec(vendor="codex")), CodexRunner)
 
 
+def test_default_runner_factory_builds_the_cursor_runner():
+    assert isinstance(_default_runner_factory(AgentSpec(vendor="cursor")), CursorRunner)
+
+
 def test_default_runner_factory_rejects_an_unimplemented_vendor():
-    with pytest.raises(ValueError, match="cursor"):
-        _default_runner_factory(AgentSpec(vendor="cursor"))
+    # model_construct skips validation: Vendor has no unimplemented member left, so the
+    # only way to reach the factory's error path is to bypass the Literal.
+    with pytest.raises(ValueError, match="nope"):
+        _default_runner_factory(AgentSpec.model_construct(vendor="nope"))
 
 
 # ---------------------------------------------------------------------------
@@ -277,7 +290,9 @@ def test_rejected_implementation_loops_then_converges(repo, tmp_path):
 class WritingRunner(ScriptedRunner):
     """Leaves an uncommitted file in the worktree when asked to implement."""
 
-    def run(self, spec, bundle, cwd, *, expect_json=True) -> RunnerResult:
+    def run(
+        self, spec, bundle, cwd, *, expect_json=True, log_prefix=None, meta=None
+    ) -> RunnerResult:
         if _ROLE_MARKERS["implement"] in bundle.user:
             Path(cwd, "new_file.py").write_text("print('x')\n")
         return super().run(spec, bundle, cwd, expect_json=expect_json)
@@ -609,7 +624,7 @@ def test_producers_are_not_asked_for_json(repo, tmp_path):
     seen = []
 
     class Recorder(ScriptedRunner):
-        def run(self, spec, bundle, cwd, *, expect_json=True):
+        def run(self, spec, bundle, cwd, *, expect_json=True, log_prefix=None, meta=None):
             seen.append(expect_json)
             return super().run(spec, bundle, cwd, expect_json=expect_json)
 
@@ -626,3 +641,198 @@ def test_producers_are_not_asked_for_json(repo, tmp_path):
 
     # investigate, investigation_review, implement, code_review
     assert seen == [False, True, False, True]
+
+
+# ---------------------------------------------------------------------------
+# kill seam: a deliberately killed agent pauses with retry / skip / abort
+# ---------------------------------------------------------------------------
+
+
+def _control_file(tmp_path, run_id="r1", item_id="i1"):
+    d = tmp_path / "runs" / run_id / item_id
+    d.mkdir(parents=True, exist_ok=True)
+    return d / "control.json"
+
+
+KILLED = {"__error__": "terminated by user"}
+
+
+def test_killed_investigate_pauses_with_retry_skip_abort(repo, tmp_path):
+    """A deliberate kill (control marker + failed call) pauses instead of looping."""
+    _control_file(tmp_path).write_text('{"action": "interrupt"}')
+    graph, stub = _graph([KILLED, REPORT, APPROVE])
+    cfg = {"configurable": {"thread_id": "t-kill"}}
+    result = graph.invoke(_state(repo, tmp_path, gates=["investigation"]), cfg)
+
+    pending = result["__interrupt__"][0].value
+    assert pending["kind"] == "killed"
+    assert pending["phase"] == "investigation"
+    assert pending["options"] == ["retry", "skip", "abort"]
+    assert not _control_file(tmp_path).exists(), "the marker must be consumed"
+
+    # retry runs investigate again and the loop proceeds normally
+    graph.invoke(Command(resume={"decision": "retry"}), cfg)
+    values = graph.get_state(cfg).values
+    assert values["investigation_iteration"] == 2
+    assert values["interrupted"] is False
+    assert stub.call_count == 3
+
+
+def test_ordinary_failure_without_marker_still_just_loops(repo, tmp_path):
+    """No marker → a failed call stays a rejecting-verdict iteration (Decision 10)."""
+    graph, stub = _graph([REPORT, {"__error__": "codex fell over"}, REPORT, APPROVE])
+    cfg = {"configurable": {"thread_id": "t-fail"}}
+    result = graph.invoke(_state(repo, tmp_path, gates=["investigation"]), cfg)
+    assert result["__interrupt__"][0].value["kind"] == "gate"  # not "killed"
+    values = graph.get_state(cfg).values
+    assert values["investigation_iteration"] == 2  # it looped, it did not pause
+    assert not values.get("interrupted")
+
+
+def test_marker_survives_successful_calls(repo, tmp_path):
+    """Only a *failed* call consumes the marker, so a kill lands on the stage it hit."""
+    _control_file(tmp_path).write_text('{"action": "interrupt"}')
+    graph, _ = _graph([REPORT, APPROVE, KILLED])
+    cfg = {"configurable": {"thread_id": "t-survive"}}
+    graph.invoke(_state(repo, tmp_path), cfg)  # gates=[] → investigation flows to implement
+    pending = graph.get_state(cfg).tasks[0].interrupts[0].value
+    assert pending["kind"] == "killed"
+    assert pending["phase"] == "implementation"
+
+
+def test_killed_implement_skip_advances(repo, tmp_path):
+    _control_file(tmp_path).write_text('{"action": "interrupt"}')
+    graph, _ = _graph([REPORT, APPROVE, KILLED])
+    cfg = {"configurable": {"thread_id": "t-skip"}}
+    graph.invoke(_state(repo, tmp_path), cfg)
+    graph.invoke(Command(resume={"decision": "skip"}), cfg)
+    values = graph.get_state(cfg).values
+    assert values["status"] == "done"  # gates=[] → skip goes straight to finalize
+    assert values["interrupted"] is False
+
+
+def test_killed_abort_ends_the_item(repo, tmp_path):
+    _control_file(tmp_path).write_text('{"action": "interrupt"}')
+    graph, _ = _graph([KILLED])
+    cfg = {"configurable": {"thread_id": "t-abort"}}
+    graph.invoke(_state(repo, tmp_path), cfg)
+    graph.invoke(Command(resume={"decision": "abort"}), cfg)
+    assert graph.get_state(cfg).values["status"] == "aborted"
+
+
+def test_killed_skip_at_investigation_honours_the_gate(repo, tmp_path):
+    """skip must not smuggle an unreviewed investigation past a configured gate."""
+    _control_file(tmp_path).write_text('{"action": "interrupt"}')
+    graph, _ = _graph([KILLED])
+    cfg = {"configurable": {"thread_id": "t-skipgate"}}
+    graph.invoke(_state(repo, tmp_path, gates=["investigation"]), cfg)
+    graph.invoke(Command(resume={"decision": "skip"}), cfg)
+    pending = graph.get_state(cfg).tasks[0].interrupts[0].value
+    assert pending["kind"] == "gate" and pending["gate"] == "investigation"
+
+
+def test_reinvoking_a_killed_thread_returns_to_the_pause(repo, tmp_path):
+    """L2: re-invoking with input restarts from START — it must not re-run the agent."""
+    _control_file(tmp_path).write_text('{"action": "interrupt"}')
+    graph, stub = _graph([KILLED])
+    cfg = {"configurable": {"thread_id": "t-reentry"}}
+    state = _state(repo, tmp_path)
+    graph.invoke(state, cfg)
+    result = graph.invoke(state, cfg)  # what a parent pass does to a non-paused child
+    assert result["__interrupt__"][0].value["kind"] == "killed"
+    assert stub.call_count == 1, "the killed stage must not be replayed silently"
+
+
+def test_skip_investigation_goes_straight_to_implement(repo, tmp_path):
+    graph, _ = _graph([REPORT, APPROVE])  # implement, code_review — nothing else
+    state = _state(repo, tmp_path)
+    state["item"]["skip_investigation"] = True
+    cfg = {"configurable": {"thread_id": "t-skipinv"}}
+    graph.invoke(state, cfg)
+    values = graph.get_state(cfg).values
+    assert values["status"] == "done"
+    assert values.get("investigation_iteration", 0) == 0
+    assert values["implementation_iteration"] == 1
+
+
+def test_skip_investigation_rerun_does_not_restart_implementation(repo, tmp_path):
+    """L2: re-invoking a skipping item mid-implementation must not send it back to v1."""
+    graph, stub = _graph([REPORT, REJECT, REPORT, APPROVE])
+    state = _state(repo, tmp_path, max_iterations=1)
+    state["item"]["skip_investigation"] = True
+    cfg = {"configurable": {"thread_id": "t-skipinv-rerun"}}
+    graph.invoke(state, cfg)  # implement v1, rejected, iterations spent → pause
+    pending = graph.get_state(cfg).tasks[0].interrupts[0].value
+    assert pending["kind"] == "loop_exhausted"
+
+    graph.invoke(state, cfg)  # a parent pass re-invoking from START
+    values = graph.get_state(cfg).values
+    assert values["implementation_iteration"] == 1, "the implementation was replayed"
+    assert stub.call_count == 2
+
+
+def test_orphaned_marker_does_not_hijack_a_later_failure(repo, tmp_path):
+    """A kill whose agent finished first leaves a marker behind. It must not turn some
+    later, unrelated timeout into a deliberate-kill pause."""
+    _control_file(tmp_path).write_text(
+        json.dumps({"action": "interrupt", "role": "investigate", "iteration": 1})
+    )
+    # investigate v1 succeeds (the kill lost the race), then code_review times out.
+    graph, _ = _graph([REPORT, APPROVE, REPORT, {"__error__": "timeout after 1200s"}])
+    cfg = {"configurable": {"thread_id": "t-orphan"}}
+    result = graph.invoke(_state(repo, tmp_path, max_iterations=1), cfg)
+    pending = result["__interrupt__"][0].value
+    assert pending["kind"] == "loop_exhausted", "an ordinary timeout was reported as a kill"
+    assert pending["phase"] == "implementation"
+
+
+def test_marker_naming_this_invocation_still_pauses(repo, tmp_path):
+    """The scoping must not break the case it exists for."""
+    _control_file(tmp_path).write_text(
+        json.dumps({"action": "interrupt", "role": "investigate", "iteration": 1})
+    )
+    graph, _ = _graph([KILLED])
+    cfg = {"configurable": {"thread_id": "t-scoped"}}
+    result = graph.invoke(_state(repo, tmp_path), cfg)
+    assert result["__interrupt__"][0].value["kind"] == "killed"
+
+
+def test_finalize_commits_the_work_onto_the_branch(repo, tmp_path):
+    """Otherwise the branch tip is still base_ref, `git merge` is a no-op, and
+    `orchestra rm` destroys the change while claiming the branch preserves it."""
+
+    class WritesCode(BaseRunner):
+        """Unlike StubRunner, this one edits the worktree — as a real agent does."""
+
+        vendor = "stub"
+
+        def __init__(self, responses):
+            self.responses = list(responses)
+
+        def build_argv(self, spec, bundle, cwd, tmpdir):
+            raise RunnerError("no processes here")
+
+        def run(self, spec, bundle, cwd, *, expect_json=True, log_prefix=None, meta=None):
+            (Path(cwd) / "feature.py").write_text("def feature():\n    return 1\n")
+            payload = self.responses.pop(0)
+            return RunnerResult(ok=True, raw_stdout=json.dumps(payload), parsed=payload)
+
+    runner = WritesCode([REPORT, APPROVE, REPORT, APPROVE])
+    graph = build_work_item_graph(checkpointer=InMemorySaver(), runner_factory=lambda spec: runner)
+    cfg = {"configurable": {"thread_id": "t-commit"}}
+    graph.invoke(_state(repo, tmp_path), cfg)
+    values = graph.get_state(cfg).values
+    assert values["status"] == "done"
+
+    wt = Path(values["worktree_path"])
+    assert not subprocess.run(
+        ["git", "status", "--porcelain"], cwd=wt, capture_output=True, text=True
+    ).stdout.strip(), "finalize left the agent's work uncommitted"
+    subject = subprocess.run(
+        ["git", "log", "-1", "--format=%s"], cwd=wt, capture_output=True, text=True
+    ).stdout.strip()
+    assert "i1" in subject
+    names = subprocess.run(
+        ["git", "show", "--name-only", "--format=", "HEAD"], cwd=wt, capture_output=True, text=True
+    ).stdout.split()
+    assert "feature.py" in names, "the change is not on the branch"

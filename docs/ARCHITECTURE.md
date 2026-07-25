@@ -59,6 +59,29 @@ concatenates the two into one positional argument. One authored prompt, two tran
 that into a rejecting verdict — so a failed call costs one loop iteration instead of killing
 the run.
 
+### Stopping an agent: wait on the process, signal the group
+
+An agent CLI is not one process. It spawns MCP servers, language servers and node daemons, and
+they inherit its stdout. Two consequences shape this code:
+
+**Never wait on the pipe.** Reading stdout to EOF waits for the *last* holder of the write end,
+which can outlive the agent by minutes or forever. `run()` waits on `proc.wait(timeout=…)` and
+runs the readers on threads it joins with a bound (`_DRAIN_GRACE_S`), so a lingering descendant
+costs at most a trailing line rather than the call. Before this, a 3s timeout was measured
+hanging past 45s, and the UI's kill left the run wedged instead of pausing it.
+
+**Signal the group, and only when the pid leads it.** Agents are spawned with
+`start_new_session=True`, so an agent's pgid is its own pid and its group is exactly its own
+tree. `_kill_tree` (timeouts, `runners/base.py`) and `_terminate` (the kill endpoint,
+`server.py`) both check `os.getpgid(pid) == pid` before `killpg`, falling back to signalling the
+single pid. That guard is load-bearing: a pid the orchestrator did *not* spawn is generally not a
+group leader, its group is the server's own, and `killpg` on it takes down the server and every
+run with it — it killed the test suite (exit 143) before the guard existed.
+
+**Timeouts come from effort.** `spec.timeout_s or EFFORT_TIMEOUTS[spec.effort]`, so
+`AgentSpec.timeout_s` defaults to `None`. A concrete default there is truthy and made the effort
+table unreachable, which silently gave every `xhigh` reviewer 600s instead of 1200s.
+
 ---
 
 ## Two graphs
@@ -91,6 +114,16 @@ finalize
 Each work item is **its own thread** with its own checkpoint history, so it is independently
 resumable, forkable, killable and re-runnable. Gates never collide between items.
 
+Two paths are not in the diagram. A **killed** agent routes to `killed_investigation` or
+`killed_implementation` — interrupt nodes offering **retry / skip / abort** — instead of
+looping. What distinguishes a kill from an ordinary failure is the pair of a `control.json`
+marker in the item directory *and* a call that actually failed: the node consumes the marker
+only on failure, so a timeout or a crash with no marker still costs one normal loop iteration,
+and a marker left behind by an agent that finished anyway is harmless. Choosing `skip` at a
+phase still honours whatever gate is configured for it. Separately, an item with
+`skip_investigation` set enters at `implement` after `setup_worktree`: it never investigates,
+and its investigation gate never fires.
+
 ### Parent graph — a run (`graph.py`)
 
 ```
@@ -107,6 +140,19 @@ START → router on start_at
 
 Child thread ids are deterministic — `f"{run_id}::{item_id}"` — which is what makes
 `spawn_children` safe to re-execute.
+
+`spawn_children` catches a child's exception, records a `failed` row and remembers it in
+`RunState.failed_items` (`item_id -> error`). Later passes skip a remembered item unless a
+decision names it, which clears the entry and retries. Without that memory a crashed item is
+re-driven — and re-paid for — by every subsequent parent pass forever: a node that *raises* never
+commits its state update, so the child's iteration counter never advances and `max_iterations`
+has no way to fire. `RunnerError` is deliberately re-raised rather than recorded, so a runaway
+loop in a test does not hide behind a `failed` row.
+
+`_run_status` turns the rows into the run's status. It distinguishes `empty` / `paused` /
+`failed` / `done` / `aborted` / `blocked`, because three cases used to collapse into `done`:
+`all([])` is True, so a run with no items reported success, and so did a run whose every item was
+aborted.
 
 ---
 
@@ -139,15 +185,66 @@ Two vendors cannot share memory, and each has its own context window. So every n
 file and state carries the **path**.
 
 ```
-runs/<run_id>/<item_id>/
-  worktree/                  git worktree on branch orchestra/<run_id>/<item_id>
-  investigation.v1.md        review.v1.json
-  investigation.v2.md        review.v2.json        ← v1 is never overwritten
-  diff.v1.patch              code_review.v1.json
+runs/<run_id>/
+  run.lock                       flock held for the duration of a pass; the exclusion, as
+                                 opposed to the advertisement
+  run.pid                        pid of the process driving this run, removed when the pass
+                                 ends; `cli.pid_alive()` is the liveness probe
+  <item_id>/
+    worktree/                    git worktree on branch orchestra/<run_id>/<item_id>
+    investigation.v1.md          review.v1.json
+    investigation.v2.md          review.v2.json      ← v1 is never overwritten
+    implementation.v1.md         code_review.v1.json
+    diff.v1.patch
+    control.json                 a kill marker, naming the invocation it aimed at:
+                                 {"action": "interrupt", "role", "iteration", "pid"}
+    logs/
+      implement.v1.log           the agent's stdout, teed as it arrives
+      implement.v1.prompt.md     the exact rendered prompt
+      implement.v1.meta.json     role, iteration, vendor, model, effort, sandbox, pid, argv,
+                                 started_at, finished_at, exit_code
 ```
 
 Versioning per iteration is what lets you read `v1 → v2 → v3` and see exactly where a loop
-drifted. It is also what a future queue UI renders.
+drifted. It is also what the web UI renders.
+
+The `logs/` triplet is what makes a run watchable. `BaseRunner.run()` uses `Popen` and tees
+stdout to the `.log` as it arrives; `.meta.json` is written **twice** — once on spawn with null
+outcome fields, so a viewer knows a call is in flight and which pid to signal, and again on
+exit with the exit code and timings. Those paths are built by string concatenation, never
+`with_suffix()`: `Path("investigate.v1").with_suffix(".log")` is `investigate.log`, which would
+fold every iteration into one file.
+
+`run.pid` answers the question a log tail cannot: whether "no new output for five minutes"
+means an agent is thinking or the driving process died.
+
+### One driver per run: `run.lock`
+
+`run.pid` advertises; `run.lock` enforces. `cli._pidfile` takes an
+`fcntl.flock(LOCK_EX | LOCK_NB)` on `runs/<id>/run.lock` for the duration of a `run` or `resume`
+pass, and a second pass exits non-zero with the holder's pid rather than proceeding. A plain
+pidfile was not enough: two `orchestra resume` processes were observed driving one run, producing
+duplicate agent calls and *two* `implement` agents writing the same git worktree.
+
+`flock` rather than comparing pids because the kernel drops it when the holder dies, however it
+dies — a crashed run leaves a stale `run.pid` and an *unlocked* `run.lock`, so the next pass just
+takes it and nothing has to reap anything. `LOCK_NB` because the alternative is blocking behind
+an agent that may run for an hour. `run.pid` stays, because flock exposes no owner and the UI's
+liveness probe needs a pid to signal.
+
+### Committing the work
+
+`finalize` calls `workspace.commit_worktree` before marking the item done. Nothing else ever
+commits: no prompt asks an agent to, so until this existed the branch tip stayed at `base_ref`
+and the entire change lived as uncommitted worktree state — `git merge` was a no-op and
+`remove_worktree`'s promise that the branch keeps the work recoverable was false in the normal
+case. It is idempotent (a clean tree commits nothing and returns False) because `finalize`
+re-runs on replay, and a commit failure logs a warning instead of failing the item: the change is
+on disk and in the diff artifact either way, which beats a `failed` row.
+
+Committing here rather than in a prompt keeps the orchestrator the only writer of history, the
+same way it already owns branches and artifact paths — and `base.md` forbids agents destructive
+git in the first place.
 
 **Investigation and implementation iterations are tracked separately.** Conflating them pointed
 the implementer at the *rejected* investigation after a two-round review *(also a real bug)*.
@@ -169,6 +266,59 @@ Consequence, learned the hard way: the registry must never reject a write the ch
 already accepted. `NOT NULL` columns broke partial upserts, because SQLite evaluates the
 constraint before conflict resolution — so `upsert_run(run_id=…, status="done")` on a phase
 transition raised `IntegrityError`. Validation belongs in `schemas.py`.
+
+---
+
+## The web server: an observer that spawns processes
+
+`orchestra serve` (`server.py`) is FastAPI + uvicorn serving a no-build vanilla-JS page from
+`static/`. It holds **no run state of its own**. Everything it shows it reads back off disk —
+tailing log files, polling the run registry, reading the checkpointer — and everything it
+changes it does by spawning a detached `orchestra run` or `orchestra resume`, exactly as a human
+at a terminal would. Stopping the server therefore kills nothing, and a run can be driven from
+the CLI and the page interchangeably.
+
+| Endpoint | Does |
+|---|---|
+| `GET /` | The page |
+| `GET /api/runs` | Every run and its status, from the registry |
+| `GET /api/runs/{run_id}` | One run: its items, and the invocation tree discovered from disk |
+| `GET /api/runs/{run_id}/pending` | What the run and its items are interrupted on |
+| `GET /api/file?path=…` | One artifact's contents, jailed to `runs_root` |
+| `GET /api/tail?path=…` | SSE live tail of a log file |
+| `POST /api/runs` | Launch: writes `items.json` / `agent_specs.json`, spawns `orchestra run` |
+| `POST /api/runs/{run_id}/resume` | Release a gate — spawns `orchestra resume`. **409** while a pass is running |
+| `POST /api/runs/{run_id}/reset` | Spawns `orchestra reset --yes`. **409** while alive, **400** on a path escape |
+| `DELETE /api/runs/{run_id}` | Spawns `orchestra rm --yes`. Same two guards |
+| `POST /api/runs/{run_id}/items/{item_id}/kill` | Write `control.json`, then SIGTERM the agent |
+
+Every spawned command carries `--runs-root`: the CLI's own default root is not necessarily the
+one the server was pointed at, and on `reset` or `rm` getting that wrong is unrecoverable.
+`rm`'s launch log goes to `runs/rm.log`, not `runs/<id>/launch.log`, because `rm` deletes that
+directory and recreating it would leave the run showing as `starting` forever.
+
+The kill endpoint writes the marker **before** the signal. That order is what guarantees the
+node classifies the death as deliberate rather than as a timeout when it observes the failed
+call. The marker names the invocation it aimed at (`role`, `iteration`, `pid`), and
+`_consume_control` ignores — and removes — a marker naming a different one. Without that scoping,
+a kill whose agent happened to finish first left a marker lying in wait to dress up some later,
+unrelated failure as a deliberate kill. An unscoped marker (hand-written, or from an older
+server) is still honoured.
+
+Three things stop the 2s poll from being wasteful. `/pending` keeps one compiled graph for the
+server's lifetime instead of rebuilding it per request — compiling was 77% of a 21.9ms request;
+25.4ms → 1.15ms — cached against the checkpoint db's **inode**, so a db deleted and recreated
+underneath is not served from a connection to the dead file. Parsed `meta.json` is memoised on
+`(path, mtime_ns, size)`, which is what makes skipping the re-parse safe rather than merely fast.
+And `GET /api/runs/{id}` carries an ETag over the registry timestamps, liveness and the newest
+meta mtime — deliberately *not* the logs, whose every append would bust it, and whose bytes reach
+the browser over `/api/tail` — so an unchanged ~21KB body becomes a 304.
+
+The invocation tree is discovered from the `logs/` directory rather than derived from a known
+pipeline shape, so it assumes nothing about which roles exist. The launch form is the one place
+that still names the default four roles.
+
+It binds `127.0.0.1`, is single-user and has no authentication. Do not expose it.
 
 ---
 
@@ -199,6 +349,31 @@ Files are **hot-read on every render**, so a prompt can be edited between loop i
 `langgraph dev` stays up. `resolve_prompt_file` prefers `<role>.<vendor>.md` when present,
 falling back to `<role>.md` — the hook exists; no vendor-specific files ship.
 
+### The prompt search path
+
+`ORCHESTRA_PROMPTS` is a `PATH`-style list of directories searched *before* the ones packaged
+with `orchestra`. Without it the only way to change a prompt is to edit the installed package,
+which the next `pip install --upgrade` overwrites — unacceptable for the thing that is actually
+the product (DECISIONS #9).
+
+Resolution is per **file**, not per directory: overriding `implement.md` alone leaves the other
+four resolving to the packaged copies. Each *candidate name* is tried across the whole path
+before the next, so a user's `implement.claude.md` beats the packaged `implement.claude.md`, and
+both beat any `implement.md`. `base.md` follows the same path — the house rules are replaceable
+wholesale, not merely appendable, which is what `prompt_overrides` already offered.
+
+The path is read per call, never cached, for the same reason the files are.
+
+### What the prompt hands an agent
+
+A rejected investigator is told the path of its **previous** report
+(`paths.prior_investigation`, empty on round 1) and asked to revise it. Every rejection round
+used to re-read the repository cold — the single largest token line-item in the system —
+because `investigate.md` said "revise the existing investigation" without naming a file, `_ctx`
+supplied a path that did not exist yet, and `base.md` forbade reading under `runs/` at all.
+`base.md` now permits exactly the paths the prompt names: your output path, and any prior
+artifact it hands you.
+
 ### Why the review loop converges
 
 The classic failure of a review loop is a reviewer finding a *fresh* crop of nitpicks every
@@ -219,14 +394,23 @@ round: each iteration looks like progress and it never terminates. Three things 
 | `schemas.py` | Every shared type. The contract. | ✅ |
 | `runners/base.py` | `BaseRunner`, JSON extraction, `StubRunner` | ✅ |
 | `runners/codex.py`, `runners/claude_code.py` | Per-vendor argv | ✅ |
-| `workspace.py` | Worktree lifecycle, diff capture | ✅ |
-| `store.py` | Run registry (upsert-only) | ✅ |
-| `prompts/` | Role prompts + Jinja loader | ✅ |
+| `runners/cursor.py` | Per-vendor argv for `cursor-agent` | ⚠️ unverified |
+| `workspace.py` | Worktree lifecycle, diff capture, commit, reset, purge | ✅ |
+| `store.py` | Run registry (upsert-only, plus `delete_run`) | ✅ |
+| `prompts/` | Role prompts + Jinja loader + `ORCHESTRA_PROMPTS` search path | ✅ |
+| `config.py` | `orchestra.toml` / `~/.orchestra/config.toml`: layering and validation only | ✅ |
 | `work_item.py` | Child graph: the two loops | ✅ |
 | `graph.py` | Parent graph: router, master, spawn | ✅ |
-| `cli.py` | `orchestra run / runs / show / resume` | ✅ |
+| `cli.py` | `orchestra run / runs / show / resume / reset / rm / serve` | ✅ |
+| `server.py` | `orchestra serve`: HTTP + SSE over the runs directory | ✅ |
+| `static/` | `index.html`, `app.css`, `app.js` — the page, no build step | ✅ |
 | `studio.py` | Zero-parameter graph factories for `langgraph dev` | ✅ |
 | `langgraph.json` | Studio wiring | ✅ |
+
+`config.py` deliberately validates nothing about agent specs — that is `AgentSpec`'s job, and
+the CLI already runs every merged spec through it so a typo fails at the command rather than
+five minutes into a run. It decides only *which* values are in play. It does allow a
+`defaults.repo` key that no command currently reads; `--repo` is still required.
 
 `studio.py` exists because the API server classifies a graph factory by counting its
 *parameters* and ignoring defaults, accepting only 0, 1 or 2. The builders take three
@@ -234,8 +418,10 @@ round: each iteration looks like progress and it never terminates. Three things 
 fails at startup. Wrapping was preferred over collapsing signatures that every other module
 and test already depends on.
 
-Deferred by design: the Cursor runner (`Vendor` already includes `"cursor"`, so it is additive),
-real parallelism in `spawn_children`, and the work-item queue UI.
+`runners/cursor.py` is written and registered in `RUNNERS`, but its flags have never been run
+against a real `cursor-agent` binary, so it is implemented, not working. Deferred by design:
+real parallelism *within* a run (`spawn_children` still runs items serially; parallelism is
+across runs, one detached process each), and auth on the server.
 
 ---
 

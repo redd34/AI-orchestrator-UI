@@ -19,7 +19,10 @@ Both the checkpointer and the registry live under one directory, chosen by `ORCH
 
 from __future__ import annotations
 
+import fcntl
+import json
 import os
+import shutil
 import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -29,7 +32,9 @@ from typing import Annotated, Any
 import typer
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.types import Command
+from pydantic import ValidationError
 
+from orchestra.config import ConfigError, load_config, pick
 from orchestra.graph import build_run_graph, latest_results
 from orchestra.runners.base import BaseRunner
 from orchestra.schemas import (
@@ -40,6 +45,7 @@ from orchestra.schemas import (
     AgentSpec,
 )
 from orchestra.store import DEFAULT_DB, Store
+from orchestra.workspace import Worktree, branch_name, purge_item, reset_worktree, worktree_path
 
 app = typer.Typer(
     help="Local multi-agent orchestrator: investigate/review, then implement/code-review.",
@@ -51,10 +57,25 @@ app = typer.Typer(
 RUNNER_FACTORY: Callable[[AgentSpec], BaseRunner] | None = None
 
 # What a human may type at a gate. `approve`/`abort` answer a phase gate; an exhausted loop
-# offers `accept`/`more`/`abort`. The graph normalises anything else to "carry on", so an
-# unknown decision is rejected here rather than silently approving something. `edit` is
-# deliberately absent: editing the item list needs a new list, which only Studio can supply.
-DECISIONS = ("approve", "abort", "accept", "more")
+# offers `accept`/`more`/`abort`; a killed agent offers `retry`/`skip`/`abort`. The graph
+# normalises anything else to "carry on", so an unknown decision is rejected here rather
+# than silently approving something. `edit` is deliberately absent: editing the item list
+# needs a new list, which only Studio can supply.
+DECISIONS = ("approve", "abort", "accept", "more", "retry", "skip")
+
+CONFIG_OPTION = typer.Option(
+    "--config",
+    help="TOML config file. Default: ./orchestra.toml, then ~/.orchestra/config.toml.",
+)
+
+
+def _load_config(explicit: Path | None) -> dict:
+    """Config is a convenience, but a *broken* config is not — surface it as a bad
+    parameter rather than silently running with defaults the user did not choose."""
+    try:
+        return load_config(explicit=explicit)
+    except ConfigError as exc:
+        raise typer.BadParameter(str(exc)) from None
 
 
 # ---------------------------------------------------------------------------
@@ -75,9 +96,81 @@ def _cfg(run_id: str) -> dict:
     return {"configurable": {"thread_id": run_id}}
 
 
+def pid_alive(pid: int) -> bool:
+    """Signal-0 liveness probe. False for a dead or never-existing pid.
+
+    Non-positive pids are rejected before the syscall: `os.kill(0, …)` targets the
+    *caller's own process group*, so a meta.json missing its pid would otherwise read
+    as "running" forever — and whoever pressed kill would signal the server itself.
+    """
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except (ProcessLookupError, OverflowError, ValueError):
+        return False
+    except PermissionError:
+        return True  # exists, owned by someone else
+    return True
+
+
+def _run_pid(runs_root: Path, run_id: str) -> int | None:
+    """The pid recorded in `run.pid`, or None if there is no readable one."""
+    try:
+        return int((runs_root / run_id / "run.pid").read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return None
+
+
 @contextmanager
-def _open_run_graph() -> Iterator[tuple[Any, Store]]:
-    """`SqliteSaver.from_conn_string` is a context manager — the graph is only usable inside it."""
+def _pidfile(runs_root: Path, run_id: str) -> Iterator[None]:
+    """Claim exclusive right to drive this run, and mark it for the UI's liveness check.
+
+    The lock is not a nicety. A plain pidfile let two `orchestra resume` processes drive one
+    run at once, which was observed producing duplicate agent calls and *two* `implement`
+    agents writing the same git worktree simultaneously.
+
+    `flock` rather than a pid comparison because the kernel releases it when the holder dies,
+    however it dies: a crashed run leaves a stale `run.pid` and an unlocked `run.lock`, so the
+    next pass simply takes it. Nothing has to reap anything. `LOCK_NB` so a second pass fails
+    loudly and immediately instead of hanging behind an agent that may run for an hour.
+
+    `run.pid` stays best-effort and separate: the viewer probes the pid inside it, and it is
+    the only way to name the holder in the message below, since flock exposes no owner.
+    """
+    run_dir = runs_root / run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    pidfile = run_dir / "run.pid"
+    handle = (run_dir / "run.lock").open("a+")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        handle.close()
+        holder = _run_pid(runs_root, run_id)
+        who = f"pid {holder}" if holder else "another process"
+        typer.echo(
+            f"run {run_id} is already being driven by {who} — wait for it to finish, "
+            f"or stop it, before starting another pass",
+            err=True,
+        )
+        raise typer.Exit(1) from None
+
+    pidfile.write_text(str(os.getpid()), encoding="utf-8")
+    try:
+        yield
+    finally:
+        pidfile.unlink(missing_ok=True)
+        fcntl.flock(handle, fcntl.LOCK_UN)
+        handle.close()
+
+
+@contextmanager
+def _open_run_graph() -> Iterator[tuple[Any, Store, Any]]:
+    """`SqliteSaver.from_conn_string` is a context manager — the graph is only usable inside it.
+
+    The checkpointer comes back too because `rm` deletes threads, and the saver is not
+    reachable from a compiled graph.
+    """
     store = Store(_db_path())
     store.init_schema()
     _checkpoint_path().parent.mkdir(parents=True, exist_ok=True)
@@ -89,6 +182,7 @@ def _open_run_graph() -> Iterator[tuple[Any, Store]]:
                 store=store,
             ),
             store,
+            checkpointer,
         )
 
 
@@ -195,36 +289,78 @@ def _render_pass(run_id: str, result: dict) -> None:
 
 @app.command()
 def run(
-    repo: Annotated[Path, typer.Option("--repo", help="Target repository to work in.")],
+    repo: Annotated[
+        Path | None,
+        typer.Option("--repo", help="Target repository to work in (or defaults.repo)."),
+    ] = None,
     goal: Annotated[
         str | None, typer.Option("--goal", help="Goal for the master to decompose.")
     ] = None,
     items: Annotated[
         Path | None,
-        typer.Option("--items", help="Markdown bullet list of work items (WORK_ITEMS.md style)."),
+        typer.Option(
+            "--items",
+            help=(
+                "Work items: a WORK_ITEMS.md-style bullet list, or a .json array of "
+                "{item_id, title, description, acceptance, skip_investigation}."
+            ),
+        ),
     ] = None,
     base_ref: Annotated[
-        str, typer.Option("--base-ref", help="Ref each worktree branches from.")
-    ] = "main",
+        str | None, typer.Option("--base-ref", help="Ref each worktree branches from.")
+    ] = None,
     max_iterations: Annotated[
-        int, typer.Option("--max-iterations", help="Review rounds per loop before pausing.")
-    ] = DEFAULT_MAX_ITERATIONS,
+        int | None,
+        typer.Option("--max-iterations", help="Review rounds per loop before pausing."),
+    ] = None,
     max_parallel: Annotated[
-        int, typer.Option("--max-parallel", help="Accepted, not yet honoured: items are serial.")
-    ] = DEFAULT_MAX_PARALLEL,
+        int | None,
+        typer.Option("--max-parallel", help="Accepted, not yet honoured: items are serial."),
+    ] = None,
     gates: Annotated[
-        str,
+        str | None,
         typer.Option(
             "--gates",
             help="Comma-separated human gates: items, investigation, final. Empty for none.",
         ),
-    ] = ",".join(DEFAULT_GATES),
+    ] = None,
     runs_root: Annotated[
         Path | None,
         typer.Option("--runs-root", help="Where worktrees and artifacts go (default ./runs)."),
     ] = None,
+    run_id_opt: Annotated[
+        str | None,
+        typer.Option("--run-id", help="Caller-chosen run id (the web UI pre-generates one)."),
+    ] = None,
+    agent_specs: Annotated[
+        Path | None,
+        typer.Option("--agent-specs", help="JSON file: {role: {vendor, model, effort, sandbox}}."),
+    ] = None,
+    prompt_overrides: Annotated[
+        Path | None,
+        typer.Option(
+            "--prompt-overrides",
+            help='JSON file: {role: "extra prompt text"}, appended to that role\'s system prompt.',
+        ),
+    ] = None,
+    config_file: Annotated[Path | None, CONFIG_OPTION] = None,
 ) -> None:
     """Start a run from a goal or a list of work items."""
+    config = _load_config(config_file)
+    base_ref = pick(config, "defaults", "base_ref", base_ref, "main")
+    max_iterations = pick(
+        config, "defaults", "max_iterations", max_iterations, DEFAULT_MAX_ITERATIONS
+    )
+    max_parallel = pick(config, "defaults", "max_parallel", max_parallel, DEFAULT_MAX_PARALLEL)
+    # `--gates ""` is meaningful (no gates at all), so the flag is parsed before `pick`
+    # sees it: an empty *list* is a real answer, an absent flag is not.
+    parsed_gates = None if gates is None else _parse_gates(gates)
+    parsed_gates = pick(config, "defaults", "gates", parsed_gates, list(DEFAULT_GATES))
+    runs_root = pick(config, "defaults", "runs_root", runs_root, None)
+    repo = pick(config, "defaults", "repo", repo, None)
+    if repo is None:
+        raise typer.BadParameter("provide --repo, or set defaults.repo in a config file")
+    repo = Path(repo)
     if not goal and not items:
         raise typer.BadParameter("provide either --goal or --items")
     if goal and items:
@@ -236,26 +372,56 @@ def run(
     if not repo.exists():
         raise typer.BadParameter(f"no such repository: {repo}")
 
-    run_id = f"r-{uuid.uuid4().hex[:8]}"
+    # Layered, each winning over the last: built-in defaults, the config file, the flag.
+    specs = {**DEFAULT_AGENT_SPECS, **(config.get("agent_specs") or {})}
+    if agent_specs is not None:
+        if not agent_specs.exists():
+            raise typer.BadParameter(f"no such agent-specs file: {agent_specs}")
+        # Merged over the defaults, not replacing them: the launch form staffs the roles
+        # a human chose to change, and an unstaffed role must still have a runner.
+        specs = {**specs, **json.loads(agent_specs.read_text(encoding="utf-8"))}
+        for role, spec in specs.items():
+            try:
+                AgentSpec(**spec)  # fail here, not five minutes into a run
+            except ValidationError as exc:
+                raise typer.BadParameter(f"agent-specs[{role}] is unusable: {exc}") from None
+
+    overrides: dict[str, str] = dict(config.get("prompt_overrides") or {})
+    if prompt_overrides is not None:
+        if not prompt_overrides.exists():
+            raise typer.BadParameter(f"no such prompt-overrides file: {prompt_overrides}")
+        raw = json.loads(prompt_overrides.read_text(encoding="utf-8"))
+        # The loader concatenates this straight into the system prompt, so a nested object
+        # would reach an agent as a Python repr rather than fail. Check the shape here.
+        if not isinstance(raw, dict) or not all(
+            isinstance(k, str) and isinstance(v, str) for k, v in raw.items()
+        ):
+            raise typer.BadParameter(
+                f"prompt-overrides must be a flat JSON object of role -> text: {prompt_overrides}"
+            )
+        overrides = {**overrides, **raw}
+
+    run_id = run_id_opt or f"r-{uuid.uuid4().hex[:8]}"
     state: dict[str, Any] = {
         "run_id": run_id,
         "start_at": "goal" if goal else "items",
         "goal": goal,
         "target_repo": str(repo.resolve()),
         "base_ref": base_ref,
-        "runs_root": str((runs_root or Path.cwd() / "runs").resolve()),
-        "agent_specs": DEFAULT_AGENT_SPECS,
-        "prompt_overrides": {},
-        "gates": _parse_gates(gates),
+        "runs_root": str((Path(runs_root) if runs_root else Path.cwd() / "runs").resolve()),
+        "agent_specs": specs,
+        "prompt_overrides": overrides,
+        "gates": list(parsed_gates),
         "max_iterations": max_iterations,
         "max_parallel": max_parallel,
     }
     if items:
         state["items_file"] = str(items.resolve())
 
-    with _open_run_graph() as (graph, _store):
-        result = graph.invoke(state, _cfg(run_id))
-    _render_pass(run_id, result)
+    with _pidfile(Path(state["runs_root"]), run_id):
+        with _open_run_graph() as (graph, _store, _cp):
+            result = graph.invoke(state, _cfg(run_id))
+        _render_pass(run_id, result)
 
 
 @app.command()
@@ -277,7 +443,7 @@ def runs() -> None:
 @app.command()
 def show(run_id: Annotated[str, typer.Argument(help="The run to inspect.")]) -> None:
     """Show a run's work items, and what any paused item is waiting for."""
-    with _open_run_graph() as (graph, store):
+    with _open_run_graph() as (graph, store, _cp):
         run_row = store.get_run(run_id)
         values = dict(graph.get_state(_cfg(run_id)).values or {})
 
@@ -345,7 +511,7 @@ def resume(
     if decision not in DECISIONS:
         raise typer.BadParameter(f"unknown decision {decision!r}; expected one of {DECISIONS}")
 
-    with _open_run_graph() as (graph, _store):
+    with _open_run_graph() as (graph, _store, _cp):
         snapshot = graph.get_state(_cfg(run_id))
         if not snapshot.values:
             typer.echo(f"unknown run {run_id} — try: orchestra runs", err=True)
@@ -353,27 +519,310 @@ def resume(
         # Interrupts on the *parent* thread are its items gate. Everything else is a child,
         # which is resumed by a fresh parent pass carrying the decision.
         parent_paused = any(task.interrupts for task in snapshot.tasks or ())
+        runs_root = Path(snapshot.values.get("runs_root") or Path.cwd() / "runs")
 
-        if item is None:
-            if not parent_paused:
-                typer.echo(
-                    f"run {run_id} is not paused at its items gate — name the work item with "
-                    f"--item; `orchestra show {run_id}` lists them",
-                    err=True,
-                )
-                raise typer.Exit(1)
-            result = graph.invoke(Command(resume={"decision": decision}), _cfg(run_id))
+        with _pidfile(runs_root, run_id):
+            if item is None:
+                if not parent_paused:
+                    typer.echo(
+                        f"run {run_id} is not paused at its items gate — name the work item "
+                        f"with --item; `orchestra show {run_id}` lists them",
+                        err=True,
+                    )
+                    raise typer.Exit(1)
+                result = graph.invoke(Command(resume={"decision": decision}), _cfg(run_id))
+            else:
+                if parent_paused:
+                    typer.echo(
+                        f"run {run_id} is paused at its own items gate; resume it without --item",
+                        err=True,
+                    )
+                    raise typer.Exit(1)
+                payload = {"decision": decision, "extra": extra}
+                result = graph.invoke({"resume_decisions": {item: payload}}, _cfg(run_id))
+
+            # Inside the context manager: `_render_pass` raises typer.Exit on a failed
+            # item, and `finally` still clears the marker.
+            _render_pass(run_id, result)
+
+
+# ---------------------------------------------------------------------------
+# cleanup: reset the code, or delete the run
+# ---------------------------------------------------------------------------
+
+RUNS_ROOT_OPTION = typer.Option(
+    "--runs-root", help="Where worktrees and artifacts live (default: the run's own, else ./runs)."
+)
+YES_OPTION = typer.Option("--yes", help="Skip the confirmation prompt.")
+
+
+def _resolve_runs_root(explicit: Path | None, values: dict) -> Path:
+    """An explicit flag wins; otherwise the run's own recorded root, otherwise ./runs.
+
+    The registry has no `runs_root` column, so the run's own answer comes from graph state —
+    which is exactly the thing that is missing when a run's checkpoint is already gone. That
+    is why `--runs-root` exists: it is the escape hatch for cleaning up partial state.
+    """
+    if explicit is not None:
+        return explicit.resolve()
+    stored = values.get("runs_root")
+    return Path(stored).resolve() if stored else (Path.cwd() / "runs").resolve()
+
+
+def _run_dir(runs_root: Path, run_id: str) -> Path:
+    """The run's directory, refusing any `run_id` that escapes `runs_root`.
+
+    `run_id` comes off the command line and lands in `shutil.rmtree`. `../..` must be a
+    parse error, never a deletion.
+    """
+    root = runs_root.resolve()
+    target = (root / run_id).resolve()
+    if target == root or root not in target.parents:
+        raise typer.BadParameter(f"run id {run_id!r} does not name a run under {root}")
+    return target
+
+
+def _item_ids(store: Store, runs_root: Path, run_id: str) -> list[str]:
+    """Every item of a run, from the registry *and* from disk.
+
+    Cleanup runs over whatever state is left, and the two disagree in both directions: a run
+    killed before its first upsert has directories and no rows, and a hand-deleted directory
+    leaves a row with nothing under it. Missing either would strand a worktree or a branch.
+    """
+    ids = [row["item_id"] for row in store.list_items(run_id)]
+    seen = set(ids)
+    run_dir = runs_root / run_id
+    if run_dir.is_dir():
+        for child in sorted(run_dir.iterdir()):
+            if child.is_dir() and child.name not in seen:
+                ids.append(child.name)
+                seen.add(child.name)
+    return ids
+
+
+def _refuse_if_alive(runs_root: Path, run_id: str) -> int | None:
+    """The pid driving this run, if any. Cleanup under a live agent is data loss."""
+    pid = _run_pid(runs_root, run_id)
+    return pid if pid is not None and pid_alive(pid) else None
+
+
+def _confirm(yes: bool) -> None:
+    if not yes:
+        typer.confirm("proceed?", abort=True)
+
+
+def _delete_threads(checkpointer: Any, run_id: str, item_ids: list[str]) -> list[str]:
+    """Drop the parent thread and one child thread per item.
+
+    Guarded on `hasattr`: `delete_thread` is a relatively recent addition to the savers, and
+    losing the history of an already-deleted run is a wart, not a reason to abort a delete
+    that has already removed the worktrees.
+    """
+    if not hasattr(checkpointer, "delete_thread"):
+        return [f"  checkpointer has no delete_thread — history for {run_id} left behind"]
+    lines = []
+    dropped = 0
+    for thread in (run_id, *(f"{run_id}::{item_id}" for item_id in item_ids)):
+        try:
+            checkpointer.delete_thread(thread)
+        except Exception as exc:  # noqa: BLE001 - report and carry on; the run is going anyway
+            lines.append(f"  thread {thread}: not dropped ({exc})")
         else:
-            if parent_paused:
-                typer.echo(
-                    f"run {run_id} is paused at its own items gate; resume it without --item",
-                    err=True,
-                )
-                raise typer.Exit(1)
-            payload = {"decision": decision, "extra": extra}
-            result = graph.invoke({"resume_decisions": {item: payload}}, _cfg(run_id))
+            dropped += 1
+    return [f"  dropped {dropped} checkpointer thread(s)", *lines]
 
-    _render_pass(run_id, result)
+
+@app.command()
+def reset(
+    run_id: Annotated[str, typer.Argument(help="The run whose worktrees to reset.")],
+    item: Annotated[str | None, typer.Option("--item", help="Reset only this work item.")] = None,
+    yes: Annotated[bool, YES_OPTION] = False,
+    runs_root: Annotated[Path | None, RUNS_ROOT_OPTION] = None,
+) -> None:
+    """Throw away what the agents did to the code, keeping the run, artifacts and history.
+
+    This is not `rm`: the branches, the run directory, the registry rows and the checkpoints
+    all survive, so the run stays resumable and its investigation is still readable. Only the
+    working trees go back to `base_ref`.
+    """
+    with _open_run_graph() as (graph, store, _cp):
+        row = store.get_run(run_id) or {}
+        values = dict(graph.get_state(_cfg(run_id)).values or {})
+        if not row and not values:
+            typer.echo(f"unknown run {run_id} — try: orchestra runs", err=True)
+            raise typer.Exit(1)
+
+        root = _resolve_runs_root(runs_root, values)
+        _run_dir(root, run_id)  # reject a run id that escapes the runs root
+        base_ref = row.get("base_ref") or values.get("base_ref")
+        if not base_ref:
+            typer.echo(f"run {run_id} has no base ref on record — nothing to reset to", err=True)
+            raise typer.Exit(1)
+
+        holder = _refuse_if_alive(root, run_id)
+        if holder is not None:
+            # Resetting a worktree an agent is writing loses that agent's work *and* leaves
+            # the run's state describing a tree that no longer matches.
+            typer.echo(
+                f"run {run_id} is being driven by pid {holder} — stop it before resetting, "
+                f"or you will pull the worktree out from under a running agent",
+                err=True,
+            )
+            raise typer.Exit(1)
+
+        item_ids = [item] if item else _item_ids(store, root, run_id)
+
+    targets = [
+        (item_id, worktree_path(root, run_id, item_id))
+        for item_id in item_ids
+        if (worktree_path(root, run_id, item_id) / ".git").exists()
+    ]
+    if not targets:
+        typer.echo(f"run {run_id}: nothing to reset — no worktree on disk")
+        return
+
+    typer.echo(f"reset {len(targets)} worktree(s) of run {run_id} to {base_ref}:")
+    for item_id, path in targets:
+        typer.echo(f"  {item_id}  {path}")
+    typer.echo("this discards every change the agents made; ignored files are kept")
+    _confirm(yes)
+
+    for item_id, path in targets:
+        reset_worktree(Worktree(path=path, branch=branch_name(run_id, item_id)), base_ref)
+        typer.echo(f"  {item_id}: reset to {base_ref}")
+
+
+def _purge_run(
+    graph: Any,
+    store: Store,
+    checkpointer: Any,
+    run_id: str,
+    runs_root: Path | None,
+    *,
+    keep_branch: bool,
+) -> list[str]:
+    """Delete one run's worktrees, branches, directory, registry rows and threads, in that
+    order. Worktrees first: `git worktree remove` needs the directory it is about to delete."""
+    values = dict(graph.get_state(_cfg(run_id)).values or {})
+    row = store.get_run(run_id) or {}
+    root = _resolve_runs_root(runs_root, values)
+    run_dir = _run_dir(root, run_id)
+    item_ids = _item_ids(store, root, run_id)
+    lines = [f"{run_id}:"]
+
+    target_repo = row.get("target_repo") or values.get("target_repo")
+    if target_repo:
+        for item_id in item_ids:
+            for did in purge_item(
+                root, run_id, item_id, Path(target_repo), keep_branch=keep_branch
+            ):
+                lines.append(f"  {item_id}: {did}")
+    elif item_ids:
+        lines.append("  no target repo on record — worktrees and branches left in place")
+
+    if run_dir.is_dir():
+        shutil.rmtree(run_dir)
+        lines.append(f"  removed {run_dir}")
+    else:
+        lines.append(f"  no run directory at {run_dir}")
+
+    lines.append(f"  removed the run row and {store.delete_run(run_id)} item row(s)")
+    lines.extend(_delete_threads(checkpointer, run_id, item_ids))
+    return lines
+
+
+@app.command(name="rm")
+def rm(
+    run_id: Annotated[str | None, typer.Argument(help="The run to delete.")] = None,
+    all_runs: Annotated[bool, typer.Option("--all", help="Delete every run.")] = False,
+    yes: Annotated[bool, YES_OPTION] = False,
+    keep_branch: Annotated[
+        bool, typer.Option("--keep-branch", help="Delete the worktree but keep its branch.")
+    ] = False,
+    runs_root: Annotated[Path | None, RUNS_ROOT_OPTION] = None,
+) -> None:
+    """Delete a run completely: worktrees, branches, artifacts, registry rows and history."""
+    if all_runs and run_id:
+        raise typer.BadParameter("name a run or pass --all, not both")
+    if not all_runs and not run_id:
+        raise typer.BadParameter("name a run to delete, or pass --all to delete every run")
+
+    with _open_run_graph() as (graph, store, checkpointer):
+        if all_runs:
+            root = _resolve_runs_root(runs_root, {})
+            targets = [row["run_id"] for row in store.list_runs()]
+            seen = set(targets)
+            # Directories with no registry row are exactly the runs `orchestra runs` cannot
+            # show, so `--all` is the only command that will ever clean them up.
+            if root.is_dir():
+                targets.extend(
+                    child.name
+                    for child in sorted(root.iterdir())
+                    if child.is_dir() and child.name not in seen
+                )
+        else:
+            targets = [run_id]  # type: ignore[list-item]
+
+        if not targets:
+            typer.echo("no runs to delete")
+            return
+
+        # All-or-nothing, and checked before anything is offered for confirmation: a partial
+        # `--all` leaves a set of runs no one can name.
+        alive = []
+        for target in targets:
+            values = dict(graph.get_state(_cfg(target)).values or {})
+            root = _resolve_runs_root(runs_root, values)
+            _run_dir(root, target)  # reject a run id that escapes the runs root
+            holder = _refuse_if_alive(root, target)
+            if holder is not None:
+                alive.append((target, holder))
+        if alive:
+            for target, holder in alive:
+                typer.echo(f"run {target} is being driven by pid {holder}", err=True)
+            typer.echo("stop it before deleting; nothing was removed", err=True)
+            raise typer.Exit(1)
+
+        typer.echo(f"delete {len(targets)} run(s), permanently:")
+        for target in targets:
+            typer.echo(f"  {target}")
+        typer.echo(
+            "this removes the worktrees, the artifacts, the registry rows and the history"
+            + (" (branches are kept)" if keep_branch else " (and the branches)")
+        )
+        _confirm(yes)
+
+        for target in targets:
+            for line in _purge_run(
+                graph, store, checkpointer, target, runs_root, keep_branch=keep_branch
+            ):
+                typer.echo(line)
+
+
+@app.command()
+def serve(
+    host: Annotated[str | None, typer.Option("--host")] = None,
+    port: Annotated[int | None, typer.Option("--port")] = None,
+    runs_root: Annotated[
+        Path | None,
+        typer.Option("--runs-root", help="The runs directory to observe (default ./runs)."),
+    ] = None,
+    config_file: Annotated[Path | None, CONFIG_OPTION] = None,
+) -> None:
+    """Serve the web UI. Observes runs; closing it never kills one."""
+    config = _load_config(config_file)
+    host = pick(config, "server", "host", host, "127.0.0.1")
+    port = pick(config, "server", "port", port, 8321)
+    runs_root = pick(config, "server", "runs_root", runs_root, None)
+    # Imported here so every other command keeps working if the server extras break.
+    import uvicorn
+
+    from orchestra.server import create_app
+
+    root = (Path(runs_root) if runs_root else Path.cwd() / "runs").resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    typer.echo(f"orchestra UI on http://{host}:{port}  (runs root: {root})")
+    uvicorn.run(create_app(runs_root=root, db_path=_db_path()), host=host, port=port)
 
 
 if __name__ == "__main__":  # pragma: no cover

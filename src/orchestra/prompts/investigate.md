@@ -30,8 +30,11 @@ A reviewer rejected your previous investigation. You MUST address every item bel
 and say in your report how you addressed each one:
 {% for b in prior_verdict.blocking %}- {{ b.what }} ({{ b.where }}): {{ b.why }}
 {% endfor %}
-Revise the existing investigation rather than starting a new one from scratch.
-{% endif %}
+{% if paths.get('prior_investigation') %}Your previous investigation is at {{ paths.prior_investigation }}.
+Read it and revise it rather than starting a new one from scratch — re-deriving the
+whole picture from the codebase again wastes the round.
+{% else %}Revise the existing investigation rather than starting a new one from scratch.
+{% endif %}{% endif %}
 
 Report your investigation as markdown with exactly these sections:
 

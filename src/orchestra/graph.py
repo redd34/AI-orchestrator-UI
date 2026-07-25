@@ -31,6 +31,7 @@ a `failed` row so the items behind it in the queue still get their turn; only a
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 from collections.abc import Callable
@@ -137,6 +138,7 @@ def normalize_items(raw: Any) -> list[dict]:
                 title=title,
                 description=str(entry.get("description") or title),
                 acceptance=[str(a) for a in (acceptance or []) if str(a).strip()],
+                skip_investigation=bool(entry.get("skip_investigation")),
             ).model_dump()
         )
     return items
@@ -215,10 +217,22 @@ def _row(item: dict, thread_id: str, values: dict, pending: list[Any]) -> dict:
 
 
 def _run_status(rows: list[dict]) -> str:
+    """The run's status as its item rows imply it.
+
+    Three cases used to collapse into "done" and shouldn't have: `all([])` is True, so a
+    run with no items — an aborted item list, or a decomposition that produced nothing —
+    reported success; a run every item of which was aborted did too; and a failed item
+    was indistinguishable from a blocked one.
+    """
+    if not rows:
+        return "empty"
     if any(row["interrupt"] for row in rows):
         return "paused"
-    if all(row["status"] in _TERMINAL for row in rows):
-        return "done"
+    if any(row["status"] == "failed" for row in rows):
+        return "failed"
+    statuses = {row["status"] for row in rows}
+    if statuses <= _TERMINAL:
+        return "done" if "done" in statuses else "aborted"
     return "blocked"
 
 
@@ -258,7 +272,13 @@ def build_run_graph(
     def load_items(state: RunState) -> dict:
         raw = state.get("items")
         if not raw and state.get("items_file"):
-            raw = parse_items_file(state["items_file"])
+            path = Path(state["items_file"])
+            if path.suffix == ".json":
+                # The web UI writes items as JSON: markdown bullets cannot carry
+                # per-item flags like skip_investigation.
+                raw = json.loads(path.read_text(encoding="utf-8"))
+            else:
+                raw = parse_items_file(path)
         items = normalize_items(raw)
         _record_run(state, "running")
         if not items:
@@ -369,6 +389,14 @@ def build_run_graph(
         row["error"] = f"{type(exc).__name__}: {exc}"
         return row
 
+    def _failed_row(state: RunState, item: dict, error: str) -> dict:
+        """Re-report a remembered failure without touching the child thread."""
+        thread_id = f"{state['run_id']}::{item['item_id']}"
+        row = _row(item, thread_id, {}, [])
+        row["status"] = "failed"
+        row["error"] = error
+        return row
+
     def spawn_children(state: RunState) -> dict:
         """Drive every item's thread once. Safe to re-run: see the module docstring."""
         items = state.get("items") or []
@@ -381,25 +409,43 @@ def build_run_graph(
                 len(items),
             )
 
+        failed = dict(state.get("failed_items") or {})
         rows = []
         for item in items:
+            item_id = item["item_id"]
+            if item_id in failed and item_id not in decisions:
+                # Already known broken and nobody asked to retry it. Driving it again
+                # would spend another agent call on the same crash — and because the
+                # crash prevents the iteration counter committing, there is no
+                # max_iterations backstop to stop that repeating forever.
+                log.info("item %s is failed; send it a decision to retry", item_id)
+                rows.append(_failed_row(state, item, failed[item_id]))
+                continue
             try:
                 rows.append(_drive(state, item, decisions))
+                failed.pop(item_id, None)
             except RunnerError:
                 # A programming error or a scripted test runner that ran dry. Swallowing
                 # it would hide a runaway loop behind a "failed" row.
                 raise
             except Exception as exc:
-                log.error("item %s failed: %s", item["item_id"], exc)
-                rows.append(_error_row(state, item, exc))
+                log.error("item %s failed: %s", item_id, exc)
+                row = _error_row(state, item, exc)
+                failed[item_id] = row["error"]
+                rows.append(row)
         _record_run(state, _run_status(rows))
         # Decisions are consumed: leaving them in state would silently answer the *next*
         # gate each child reaches with the answer a human gave to the previous one.
-        return {"results": rows, "resume_decisions": {}}
+        return {"results": rows, "resume_decisions": {}, "failed_items": failed}
 
     # ---- routers -------------------------------------------------------
 
     def route_entry(state: RunState) -> Literal["master_decompose", "load_items"]:
+        # Once items exist, never decompose again: a resume pass re-enters here, and a
+        # second decomposition is a paid call that replaces the queue and orphans any
+        # paused child (2026-07-25 audit, bug 1).
+        if state.get("items"):
+            return "load_items"
         return "master_decompose" if state.get("start_at") == "goal" else "load_items"
 
     def route_after_items(state: RunState) -> Literal["approve_items", "spawn_children"]:

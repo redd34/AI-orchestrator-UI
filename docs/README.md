@@ -8,8 +8,9 @@ Start wherever matches what you're doing.
 | Know why it was built this way | [`DECISIONS.md`](DECISIONS.md) |
 | Fix something that's misbehaving | [`TROUBLESHOOTING.md`](TROUBLESHOOTING.md) |
 | See the original design and its reasoning | [`specs/2026-07-25-agent-orchestra-design.md`](specs/2026-07-25-agent-orchestra-design.md) |
-| Build the live TUI (streaming + Textual app) | [`specs/2026-07-25-tui-design.md`](specs/2026-07-25-tui-design.md) |
+| Understand streamed agent output, or the TUI that was not built | [`specs/2026-07-25-tui-design.md`](specs/2026-07-25-tui-design.md) |
 | Pick up unfinished implementation work | [`superpowers/plans/2026-07-25-agent-orchestra.md`](superpowers/plans/2026-07-25-agent-orchestra.md) |
+| See how the web UI was built | [`superpowers/plans/2026-07-25-web-ui.md`](superpowers/plans/2026-07-25-web-ui.md) |
 | Work on this repo as an agent | [`../AGENTS.md`](../AGENTS.md) |
 
 ## How these differ
@@ -23,6 +24,11 @@ They overlap deliberately, but they answer different questions:
 - **`TROUBLESHOOTING.md`** — symptom-first. Every entry is a failure that actually happened.
 - **`specs/…-design.md`** — the design as agreed *before* implementation. Historical intent; where
   it and `ARCHITECTURE.md` disagree, the architecture doc is current.
+- **`specs/…-tui-design.md`** — partly shipped. Part A (streamed agent logs, plus the prompt and
+  meta files written next to them) is built and is what the web UI reads. Part B, the Textual
+  TUI itself, is **superseded by the web UI** and will not be built unless terminal-only use
+  comes back; its §7 rule — render what the run reports, never hardcode the pipeline — still
+  governs, and tests enforce it.
 - **`superpowers/plans/…`** — the task-by-task build plan, with ticked steps and per-wave
   "as built" sections recording what the plan got wrong. The most honest record of what changed
   and why.

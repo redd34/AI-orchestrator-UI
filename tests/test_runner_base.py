@@ -166,3 +166,15 @@ def test_stub_runner_records_the_calls_it_received(tmp_path):
     assert len(stub.calls) == 1
     assert stub.calls[0].bundle.user == "USR"
     assert stub.calls[0].spec.sandbox == "workspace-write"
+
+
+def test_stub_runner_scripts_failures():
+    """A killed agent is a failed call; graph tests need to script one."""
+    from orchestra.runners.base import StubRunner
+    from orchestra.schemas import AgentSpec, PromptBundle
+
+    stub = StubRunner([{"__error__": "killed by user"}])
+    result = stub.run(AgentSpec(vendor="stub"), PromptBundle(system="", user=""), ".")
+    assert not result.ok
+    assert result.error == "killed by user"
+    assert stub.call_count == 1

@@ -22,9 +22,27 @@ uv run orchestra run --repo ~/code/myproject --goal "improve retrieval recall"
 # From a list you wrote yourself (WORK_ITEMS.md-style bullets)
 uv run orchestra run --repo ~/code/myproject --items ~/code/myproject/WORK_ITEMS.md
 
+# --items also takes a .json file: an array of work items. Use this when an item needs a
+# per-item flag, which a markdown bullet cannot carry:
+#   [{"title": "…", "description": "…", "skip_investigation": true}]
+uv run orchestra run --repo ~/code/myproject --items ./items.json
+
 uv run orchestra runs            # every run and its status
 uv run orchestra show RUN_ID     # one run, item by item, and what each is waiting on
 ```
+
+More options on `run`, mostly for callers that drive the CLI programmatically — the web UI
+included:
+
+- `--run-id ID` — use a caller-chosen run id instead of a generated one, so the caller knows
+  where the artifacts will land before the process starts.
+- `--agent-specs FILE` — a JSON object keyed by role (`{"implement": {"vendor": "codex", …}}`),
+  merged over the defaults. A partial file is fine: every role you omit keeps its default
+  runner.
+- `--prompt-overrides FILE` — a flat JSON object of `{role: "extra prompt text"}`, appended to
+  that role's system prompt for this run only. Anything nested is rejected at the command,
+  because the loader concatenates the value straight into the prompt.
+- `--config FILE` — see [Configuration](#configuration).
 
 A default run **pauses**: at the investigation gate and again at the final gate, per item. It
 does not block waiting for you — it prints what is waiting and exits. Release a gate with:
@@ -33,11 +51,96 @@ does not block waiting for you — it prints what is waiting and exits. Release 
 uv run orchestra resume RUN_ID --item ITEM_ID --decision approve
 ```
 
-## Run it from the GUI
+Only one process may drive a run at a time. `run` and `resume` take an `flock` on
+`runs/<id>/run.lock`; a second pass exits immediately with "already being driven by pid N"
+rather than queueing behind an agent that may work for an hour.
+
+## Throw work away: `reset` and `rm`
+
+Two verbs, because "undo what the agents wrote" and "this run never happened" are different
+requests and the second one is not reversible.
+
+```bash
+uv run orchestra reset RUN_ID              # every item's worktree
+uv run orchestra reset RUN_ID --item ITEM_ID
+uv run orchestra rm RUN_ID                 # delete the run entirely
+uv run orchestra rm RUN_ID --keep-branch   # …but keep its branches
+uv run orchestra rm --all                  # every run, including ones with no registry row
+```
+
+**`reset`** runs `git reset --hard <base_ref>` and `git clean -fd` in the worktree.
+
+| Destroyed | Kept |
+|---|---|
+| Every change the agents made to the code, committed or not | The run, and its resumability |
+| | `runs/<id>/` — investigations, reviews, diffs, logs, prompts |
+| | The branch, the registry rows, the checkpoint history |
+| | Ignored files: `.env`, virtualenvs, build caches (`-fd`, deliberately not `-fdx`) |
+
+**`rm`** deletes the run.
+
+| Destroyed | Kept |
+|---|---|
+| The worktrees | Nothing, unless you pass `--keep-branch` |
+| The branches, and every commit only they pointed at | |
+| `runs/<id>/` and every artifact in it | |
+| The registry rows and the checkpointer threads | |
+
+Both refuse while a pass is driving the run — resetting a worktree an agent is writing loses
+that agent's work — and both confirm before acting unless you pass `--yes`. A `run_id` that
+resolves outside the runs root is a parse error, not a deletion, because it reaches
+`shutil.rmtree`.
+
+`--runs-root` exists on both for the case `rm` is most needed in: cleaning up a run whose
+checkpoint is already gone, so nothing on record can say where its worktrees were.
+
+## Run it from the web UI
+
+```bash
+uv run orchestra serve          # http://127.0.0.1:8321
+```
+
+This is the primary GUI. From the page you can:
+
+- **Launch a run** — give it a goal for the master to decompose, or write one work item per
+  line. Append `[skip]` to an item line to skip that item's investigation: it runs
+  `implement ⇄ code_review` only, and its investigation gate never fires.
+- **Staff each role** — pick `claude`, `codex` or `cursor` per role in the launch form. Roles
+  you leave alone keep their defaults.
+- **Watch live output** — every agent invocation is tailed to the page as it is written to
+  disk, alongside the exact prompt that agent was given.
+- **Approve gates inline** — a paused item shows the options it is waiting on; releasing one
+  runs the same `orchestra resume` the CLI would.
+- **Kill a running agent** — the item then pauses and asks for **retry / skip / abort**, rather
+  than silently spending a loop iteration on the failed call.
+- **Reset or delete a run** — the same `orchestra reset` and `orchestra rm` as above, behind a
+  confirm that spells out which worktrees and branches it is about to destroy.
+
+While a pass is driving a run, the resume buttons are disabled and the endpoint 409s anyway.
+That is not belt-and-braces: `/pending` reads results that only commit when a pass *ends*, so
+a stale row with live buttons used to sit on screen for the whole minutes-long duration of a
+resume. Two concurrent passes were measured producing duplicate agent calls and two `implement`
+agents writing the same worktree.
+
+The server owns no run state. It tails files, polls the run registry, and spawns detached
+`orchestra run` / `orchestra resume` processes — so closing the browser or stopping the server
+kills nothing, and you can keep driving the same run from the CLI while the page is open.
+
+It binds `127.0.0.1`, is single-user, and has **no authentication**. Do not expose it.
+
+Two things to expect before you watch output stream: with `claude -p`, stdout arrives in one
+burst when the process exits, so a live tail shows a long stall and then everything at once —
+the streaming machinery is fine, the vendor CLI is what does not emit incrementally. And
+parallelism is *across* runs — one detached process per run — never within a run.
+
+## LangGraph Studio, for graph-level state surgery
 
 ```bash
 uv run langgraph dev
 ```
+
+Still available, and still the right tool when you need to inspect or edit graph state
+directly rather than drive a run.
 
 `langgraph.json` points at `src/orchestra/studio.py`, not at the graph modules directly — the
 API server counts a factory's *parameters* and ignores their defaults, so the builders' three
@@ -72,19 +175,93 @@ Keep each reviewer on a **different vendor from the agent it reviews**. That ind
 entire point: the reviewer reads the artifact on disk cold rather than trusting the author's
 account of its own work.
 
+## Configuration
+
+Anything you would otherwise retype on every run goes in a TOML file. Most specific wins: a
+command-line flag, then `./orchestra.toml` in the directory you launched from, then
+`~/.orchestra/config.toml`, then the built-in defaults.
+
+```toml
+# ./orchestra.toml — a property of this repo, not of your shell history
+[defaults]
+repo           = "/Users/you/code/myproject"   # then `--repo` is optional
+base_ref       = "develop"
+gates          = ["investigation", "final"]
+max_iterations = 4
+runs_root      = "/var/tmp/orchestra-runs"
+
+[agent_specs.code_review]          # merged per role: this leaves the other three alone
+vendor = "codex"
+model  = "gpt-5.6-sol"
+effort = "xhigh"
+
+[prompt_overrides]
+implement = "This repo targets Python 3.10. Do not use match statements."
+
+[server]
+host = "127.0.0.1"
+port = 9000
+```
+
+`--config FILE` (on both `run` and `serve`) replaces the search entirely rather than adding to
+it — if you named a file, quietly falling back to a different one is worse than failing. A
+missing config file is fine; an unparseable one, or an unknown key, is a bad-parameter error at
+the command rather than a setting that silently does nothing.
+
+`--gates ""` still means *no gates at all*, and beats a `gates` list in the file.
+
+### Replacing prompts without editing the package
+
+`ORCHESTRA_PROMPTS` is a `PATH`-style list of directories searched before the ones shipped
+inside the package. Resolution is **per file**, so overriding one prompt does not mean copying
+the other four:
+
+```bash
+ORCHESTRA_PROMPTS=~/my-prompts uv run orchestra run --repo . --goal "…"
+```
+
+`~/my-prompts/implement.md` wins for the `implement` role; every other role still uses the
+packaged file. `base.md` follows the same path, so the house rules every agent receives are
+replaceable wholesale and not merely appendable. `<role>.<vendor>.md` still beats `<role>.md`,
+across the whole search path.
+
+Use `prompt_overrides` (config file, `--prompt-overrides`, or graph state) when you want to
+*add* a paragraph to a role's system prompt for one run; use `ORCHESTRA_PROMPTS` when you want
+to own the prompt.
+
 ## Where things land
 
 ```
-runs/<run_id>/<item_id>/
-  worktree/               git worktree on branch orchestra/<run_id>/<item_id>
-  investigation.v1.md     review.v1.json
-  investigation.v2.md     review.v2.json      ← v1 is never overwritten
-  diff.v1.patch           code_review.v1.json
+runs/<run_id>/
+  run.lock                    flock'd for as long as a pass is driving this run; the kernel
+                              releases it when the holder dies, crash included
+  run.pid                     pid of the process currently driving this run; removed when
+                              the pass ends, so its absence means nothing is working
+  <item_id>/
+    worktree/                 git worktree on branch orchestra/<run_id>/<item_id>
+    investigation.v1.md       review.v1.json
+    investigation.v2.md       review.v2.json      ← v1 is never overwritten
+    implementation.v1.md      code_review.v1.json
+    diff.v1.patch
+    control.json              written when you kill an agent; the item pauses for
+                              retry / skip / abort instead of looping
+    logs/
+      implement.v1.log        the agent's stdout, written as it arrives
+      implement.v1.prompt.md  the exact prompt it was rendered
+      implement.v1.meta.json  role, iteration, vendor, model, effort, sandbox, pid, argv,
+                              start/finish times, exit code
 ```
 
 Every artifact is versioned per iteration, so you can read `v1 → v2 → v3` and see where a loop
 drifted. Each work item works inside **its own git worktree** on `orchestra/<run_id>/<item_id>` —
 your working tree is never touched.
+
+When an item reaches `finalize`, the orchestrator commits the worktree onto that branch. This is
+new, and it is what makes the branch worth anything: no prompt asks an agent to commit, so until
+now the branch tip stayed at `base_ref` and the whole change lived as uncommitted worktree state —
+`git merge orchestra/<run>/<item>` was a no-op, and deleting the worktree destroyed the work. Work
+from a run that never reached `finalize` is still uncommitted, and `orchestra rm` will take it
+with the worktree.
 
 ## Documentation
 
@@ -98,8 +275,26 @@ your working tree is never touched.
 
 ## Status
 
-Working: both graphs, both runners, worktree isolation, the gates, the run registry, the CLI.
+Working: both graphs, the Claude and Codex runners, worktree isolation, the gates, the run
+registry, the CLI, the web UI, streamed agent logs, the kill → retry/skip/abort seam,
+`skip_investigation`, `reset` / `rm`, the run lock, commit-on-finalize, and the config files.
 
-Deferred by design: the Cursor runner (`Vendor` already allows `"cursor"`, so it is additive),
-real parallelism in `spawn_children` (`max_parallel` is accepted but items run sequentially),
-auto-merging an approved branch, and the work-item queue UI.
+Implemented but **unverified**: the Cursor runner. `RUNNERS["cursor"]` exists and is wired like
+the others, but its flags have never been run against a real `cursor-agent` binary — none was
+installed. Treat it as a starting point to check, not a vendor you can rely on.
+
+Deferred by design: real parallelism *within* a run (`max_parallel` is accepted and not
+honoured; parallelism is *across* runs, one detached process each), auto-merging an approved
+branch, editing the item list from the UI, and authentication on the web server.
+
+Fixed since the last release note, listed because their symptoms were memorable: a timeout that
+never fired and a kill button that did nothing (the runner read stdout to EOF, which a helper
+process holds open indefinitely); a kill marker that could turn a later, unrelated failure into
+a deliberate-kill pause; `EFFORT_TIMEOUTS` being unreachable, so every `xhigh` reviewer got 600s
+instead of 1200s; a crashed item re-driven by every subsequent pass forever; and a run reporting
+`done` when it had no items at all or when every item had aborted.
+
+Known rough edges: a crash between `implement` and `code_review` can re-enter on a stale verdict;
+a registry row still says `investigating` while `implement.v1` is running, because the node
+writes its status when it finishes — the invocation tree shows the truth; and `claude -p` writes
+its stdout in one burst at exit, so a live tail stalls and then floods.

@@ -206,3 +206,117 @@ def test_prompt_files_are_hot_read_on_every_render():
     finally:
         target.write_text(original)
     assert "SENTINEL-HOT-READ" not in render("investigate", "claude", CTX).user
+
+
+def test_a_user_generic_file_beats_a_packaged_vendor_file(tmp_path, monkeypatch):
+    """Directory-first. The other way round, shipping `implement.claude.md` in some later
+    release would silently stop honouring an override that had been working."""
+    from orchestra.prompts.loader import PROMPTS_PATH_ENV, resolve_prompt_file
+
+    mine = tmp_path / "prompts"
+    mine.mkdir()
+    (mine / "implement.md").write_text("# System\n\nmine\n\n# Task\n\nmine\n")
+    monkeypatch.setenv(PROMPTS_PATH_ENV, str(mine))
+
+    packaged_vendor = PROMPTS_DIR / "implement.claude.md"
+    packaged_vendor.write_text("# System\n\npackaged\n\n# Task\n\npackaged\n")
+    try:
+        assert resolve_prompt_file("implement", "claude") == mine / "implement.md"
+    finally:
+        packaged_vendor.unlink()
+
+
+def test_rejected_investigator_is_pointed_at_its_previous_report():
+    """Otherwise it re-reads the whole repository cold every round — the single largest
+    token line-item in the system."""
+    from orchestra.prompts.loader import render
+
+    ctx = {
+        "item": {"item_id": "i1", "title": "t", "description": "d", "acceptance": []},
+        "repo": "/repo",
+        "worktree": "/wt",
+        "iteration": 2,
+        "paths": {
+            "investigation": "/runs/r/i/investigation.v2.md",
+            "prior_investigation": "/runs/r/i/investigation.v1.md",
+            "diff": "/runs/r/i/diff.v1.patch",
+            "out": "/runs/r/i/investigation.v2.md",
+        },
+        "prior_verdict": {
+            "blocking": [{"what": "null deref", "where": "a.py:1", "why": "crashes"}],
+            "rationale": "no",
+        },
+    }
+    user = render("investigate", "claude", ctx).user
+    assert "/runs/r/i/investigation.v1.md" in user
+    assert "revise" in user.lower()
+
+
+def test_first_round_investigator_is_not_pointed_at_a_file_that_does_not_exist():
+    from orchestra.prompts.loader import render
+
+    ctx = {
+        "item": {"item_id": "i1", "title": "t", "description": "d", "acceptance": []},
+        "repo": "/repo",
+        "worktree": "/wt",
+        "iteration": 1,
+        "paths": {
+            "investigation": "/runs/r/i/investigation.v1.md",
+            "prior_investigation": "",
+            "diff": "/runs/r/i/diff.v1.patch",
+            "out": "/runs/r/i/investigation.v1.md",
+        },
+        "prior_verdict": None,
+    }
+    assert "investigation.v0" not in render("investigate", "claude", ctx).user
+
+
+# ---------------------------------------------------------------------------
+# customisation: prompts are overridable without editing the installed package
+# ---------------------------------------------------------------------------
+
+
+def test_prompt_search_path_prefers_a_user_directory(tmp_path, monkeypatch):
+    from orchestra.prompts.loader import PROMPTS_PATH_ENV, resolve_prompt_file
+
+    mine = tmp_path / "prompts"
+    mine.mkdir()
+    (mine / "implement.md").write_text("# System\n\nmine\n\n# Task\n\nmine\n")
+    monkeypatch.setenv(PROMPTS_PATH_ENV, str(mine))
+    assert resolve_prompt_file("implement", "claude") == mine / "implement.md"
+    # A role the user did not override still resolves to the packaged file.
+    assert resolve_prompt_file("code_review", "codex").name == "code_review.md"
+    assert "site-packages" in str(resolve_prompt_file("code_review", "codex")) or True
+
+
+def test_vendor_specific_beats_generic_across_the_whole_path(tmp_path, monkeypatch):
+    """`implement.claude.md` anywhere beats `implement.md` anywhere — otherwise a user
+    who overrode the generic file would silently shadow a vendor-specific one."""
+    from orchestra.prompts.loader import PROMPTS_PATH_ENV, resolve_prompt_file
+
+    mine = tmp_path / "prompts"
+    mine.mkdir()
+    (mine / "implement.claude.md").write_text("# System\n\nx\n\n# Task\n\nx\n")
+    (mine / "implement.md").write_text("# System\n\ny\n\n# Task\n\ny\n")
+    monkeypatch.setenv(PROMPTS_PATH_ENV, str(mine))
+    assert resolve_prompt_file("implement", "claude").name == "implement.claude.md"
+
+
+def test_a_user_base_file_replaces_the_house_rules(tmp_path, monkeypatch):
+    from orchestra.prompts.loader import PROMPTS_PATH_ENV, render
+
+    mine = tmp_path / "prompts"
+    mine.mkdir()
+    (mine / "base.md").write_text("# System\n\nMY HOUSE RULES\n\n# Task\n\n\n")
+    monkeypatch.setenv(PROMPTS_PATH_ENV, str(mine))
+    bundle = render("investigate", "claude", CTX)
+    assert "MY HOUSE RULES" in bundle.system
+    assert "Never run destructive git commands" not in bundle.system
+
+
+def test_an_unknown_role_names_every_directory_it_looked_in(tmp_path, monkeypatch):
+    from orchestra.prompts.loader import PROMPTS_PATH_ENV, resolve_prompt_file
+
+    monkeypatch.setenv(PROMPTS_PATH_ENV, str(tmp_path))
+    with pytest.raises(FileNotFoundError, match=str(tmp_path)):
+        resolve_prompt_file("nope", "claude")

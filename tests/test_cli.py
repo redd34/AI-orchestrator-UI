@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 
@@ -334,3 +335,594 @@ def test_show_reports_what_a_paused_item_is_waiting_for(repo, tmp_path, db, stub
     assert "awaiting_gate" in output
     assert "investigation" in output
     assert f"orchestra resume {run_id} --item item-1 --decision approve" in output
+
+
+# ---------------------------------------------------------------------------
+# run.pid liveness
+# ---------------------------------------------------------------------------
+
+
+def test_run_writes_and_clears_pidfile(repo, tmp_path, db, stub, items_file, monkeypatch):
+    """While a pass is driving agents, run.pid names the driving process."""
+    stub.responses.extend(ROUND)
+    observed = {}
+    real_render = cli._render_pass
+
+    def spy(run_id, result):
+        pidfile = tmp_path / "runs" / run_id / "run.pid"
+        observed["existed"] = pidfile.exists()
+        observed["content"] = pidfile.read_text() if pidfile.exists() else None
+        observed["run_id"] = run_id
+        return real_render(run_id, result)
+
+    monkeypatch.setattr(cli, "_render_pass", spy)
+    result = _start(repo, tmp_path, items_file, "--gates", "")
+    assert result.exit_code == 0, result.output
+    assert observed["existed"], "run.pid must exist while the pass is live"
+    assert observed["content"] == str(os.getpid())
+    # After the command returns, the pidfile is gone: the process is no longer driving.
+    assert not (tmp_path / "runs" / observed["run_id"] / "run.pid").exists()
+
+
+def test_resume_writes_and_clears_pidfile(repo, tmp_path, db, stub, items_file, monkeypatch):
+    """A resume pass drives agents too, so it must claim the same marker."""
+    stub.responses.extend([REPORT, APPROVE, REPORT, APPROVE])
+    run_id = _run_id(_ok(_start(repo, tmp_path, items_file, "--gates", "investigation")))
+
+    observed = {}
+    real_render = cli._render_pass
+
+    def spy(rid, result):
+        observed["existed"] = (tmp_path / "runs" / rid / "run.pid").exists()
+        return real_render(rid, result)
+
+    monkeypatch.setattr(cli, "_render_pass", spy)
+    _ok(_invoke("resume", run_id, "--item", "item-1", "--decision", "approve"))
+    assert observed["existed"], "run.pid must exist while a resume pass is live"
+    assert not (tmp_path / "runs" / run_id / "run.pid").exists()
+
+
+def test_pid_alive():
+    from orchestra.cli import pid_alive
+
+    assert pid_alive(os.getpid())
+    assert not pid_alive(2**22 + 12345)  # far above any default pid_max
+    # os.kill(0, sig) means "my whole process group" and would report alive; os.kill
+    # with a negative pid means a process group too. Neither is a running agent.
+    assert not pid_alive(0)
+    assert not pid_alive(-1)
+
+
+# ---------------------------------------------------------------------------
+# options the web UI drives
+# ---------------------------------------------------------------------------
+
+
+def test_run_accepts_run_id_and_agent_specs(repo, tmp_path, db, stub, items_file):
+    """--run-id makes the id caller-chosen (the server pre-generates it); --agent-specs
+    staffs roles from a JSON file (the server writes it from the launch form)."""
+    import json
+
+    stub.responses.extend(ROUND)
+    specs_file = tmp_path / "specs.json"
+    # Deliberately partial: the two roles a human restaffed. The rest keep the defaults,
+    # which the stubbed RUNNER_FACTORY serves anyway.
+    specs_file.write_text(json.dumps({r: {"vendor": "stub"} for r in ("investigate", "implement")}))
+    result = _start(
+        repo,
+        tmp_path,
+        items_file,
+        "--run-id",
+        "r-fixed001",
+        "--agent-specs",
+        str(specs_file),
+        "--gates",
+        "",
+    )
+    assert result.exit_code == 0, result.output
+    assert "r-fixed001" in result.output
+
+
+def test_partial_agent_specs_keep_the_defaults_for_every_other_role(tmp_path, db):
+    import json
+
+    specs_file = tmp_path / "specs.json"
+    specs_file.write_text(json.dumps({"investigate": {"vendor": "codex"}}))
+    from orchestra.schemas import DEFAULT_AGENT_SPECS
+
+    merged = {**DEFAULT_AGENT_SPECS, **json.loads(specs_file.read_text())}
+    assert set(merged) == set(DEFAULT_AGENT_SPECS)
+    assert merged["investigate"] == {"vendor": "codex"}
+
+
+def test_run_rejects_an_unusable_agent_specs_file(repo, tmp_path, db, stub, items_file):
+    import json
+
+    specs_file = tmp_path / "specs.json"
+    specs_file.write_text(json.dumps({"investigate": {"vendor": "not-a-vendor"}}))
+    result = _start(repo, tmp_path, items_file, "--agent-specs", str(specs_file))
+    assert result.exit_code != 0
+    assert "investigate" in result.output
+
+
+def test_run_rejects_a_missing_agent_specs_file(repo, tmp_path, db, stub, items_file):
+    result = _start(repo, tmp_path, items_file, "--agent-specs", str(tmp_path / "nope.json"))
+    assert result.exit_code != 0
+    assert "agent-specs" in result.output
+
+
+def test_serve_is_a_command():
+    output = _ok(_invoke("--help"))
+    assert re.search(r"\bserve\b", output)
+
+
+def test_run_accepts_prompt_overrides_and_they_reach_the_agent(
+    repo, tmp_path, db, stub, items_file
+):
+    """`prompt_overrides` was wired all the way through state and rendering, but the CLI
+    hardcoded `{}` — so the feature was unreachable from the command line."""
+    import json
+
+    overrides = tmp_path / "overrides.json"
+    overrides.write_text(json.dumps({"investigate": "ALWAYS CHECK THE CACHE LAYER"}))
+    stub.responses.extend(ROUND)
+
+    _ok(_start(repo, tmp_path, items_file, "--gates", "", "--prompt-overrides", str(overrides)))
+
+    # ROUND drives investigate, investigation_review, implement, code_review in that order,
+    # so only the first call may carry an override staffed against `investigate`.
+    assert len(stub.calls) == 4
+    carrying = [
+        i for i, c in enumerate(stub.calls) if "ALWAYS CHECK THE CACHE LAYER" in c.bundle.system
+    ]
+    assert carrying == [0], f"override reached calls {carrying}, expected only investigate"
+
+
+def test_run_rejects_a_missing_prompt_overrides_file(repo, tmp_path, db, stub, items_file):
+    result = _start(repo, tmp_path, items_file, "--prompt-overrides", str(tmp_path / "nope.json"))
+    assert result.exit_code != 0
+    assert "prompt-overrides" in result.output
+
+
+def test_run_rejects_prompt_overrides_that_are_not_flat_strings(
+    repo, tmp_path, db, stub, items_file
+):
+    import json
+
+    overrides = tmp_path / "overrides.json"
+    overrides.write_text(json.dumps({"investigate": {"text": "nested"}}))
+    result = _start(repo, tmp_path, items_file, "--prompt-overrides", str(overrides))
+    assert result.exit_code != 0
+    assert "prompt-overrides" in result.output
+
+
+# ---------------------------------------------------------------------------
+# reset: throw away what the agent did to the code, keep the run
+# ---------------------------------------------------------------------------
+
+
+def _paused_run(repo, tmp_path, stub, items_file, *extra):
+    """A run stopped at its investigation gate, so its worktree exists on disk."""
+    stub.responses.extend(ROUND)
+    return _run_id(_ok(_start(repo, tmp_path, items_file, "--gates", "investigation", *extra)))
+
+
+def _worktree(tmp_path, run_id, item_id="item-1"):
+    return tmp_path / "runs" / run_id / item_id / "worktree"
+
+
+def test_reset_discards_modified_and_untracked_files(repo, tmp_path, db, stub, items_file):
+    run_id = _paused_run(repo, tmp_path, stub, items_file)
+    wt = _worktree(tmp_path, run_id)
+    (wt / "a.txt").write_text("the agent broke this\n")
+    (wt / "junk.py").write_text("scratch\n")
+
+    output = _ok(_invoke("reset", run_id, "--yes"))
+
+    assert (wt / "a.txt").read_text() == "hello\n"
+    assert not (wt / "junk.py").exists()
+    assert "item-1" in output
+
+
+def test_reset_is_a_no_op_on_a_clean_worktree(repo, tmp_path, db, stub, items_file):
+    run_id = _paused_run(repo, tmp_path, stub, items_file)
+    wt = _worktree(tmp_path, run_id)
+    _ok(_invoke("reset", run_id, "--yes"))
+    _ok(_invoke("reset", run_id, "--yes"))
+    assert (wt / "a.txt").read_text() == "hello\n"
+
+
+def test_reset_keeps_the_run_its_registry_row_and_its_artifacts(
+    repo, tmp_path, db, stub, items_file
+):
+    run_id = _paused_run(repo, tmp_path, stub, items_file)
+    artifact = tmp_path / "runs" / run_id / "item-1" / "investigation.v1.md"
+    assert artifact.exists(), "the run should have written an investigation artifact"
+
+    _ok(_invoke("reset", run_id, "--yes"))
+
+    assert artifact.exists(), "reset must not touch the run's artifacts"
+    assert Store(db).get_run(run_id) is not None
+    assert Store(db).list_items(run_id)
+
+
+def test_reset_refuses_while_the_run_is_alive(repo, tmp_path, db, stub, items_file):
+    run_id = _paused_run(repo, tmp_path, stub, items_file)
+    wt = _worktree(tmp_path, run_id)
+    (wt / "a.txt").write_text("agent is mid-edit\n")
+    (tmp_path / "runs" / run_id / "run.pid").write_text(str(os.getpid()))
+
+    result = _invoke("reset", run_id, "--yes")
+
+    assert result.exit_code != 0
+    assert str(os.getpid()) in result.output
+    assert (wt / "a.txt").read_text() == "agent is mid-edit\n", "reset ran anyway"
+
+
+def test_reset_without_yes_requires_confirmation(repo, tmp_path, db, stub, items_file):
+    run_id = _paused_run(repo, tmp_path, stub, items_file)
+    wt = _worktree(tmp_path, run_id)
+    (wt / "a.txt").write_text("keep me\n")
+
+    declined = cli_runner.invoke(cli.app, ["reset", run_id], input="n\n")
+
+    assert declined.exit_code != 0
+    assert (wt / "a.txt").read_text() == "keep me\n"
+
+    accepted = cli_runner.invoke(cli.app, ["reset", run_id], input="y\n")
+    assert accepted.exit_code == 0, accepted.output
+    assert (wt / "a.txt").read_text() == "hello\n"
+
+
+def test_reset_can_target_a_single_item(repo, tmp_path, db, stub, items_file):
+    two_items = tmp_path / "TWO.md"
+    two_items.write_text("# Work items\n\n- Fix the parser\n- Fix the lexer\n")
+    stub.responses.extend(ROUND * 2)
+    run_id = _run_id(_ok(_start(repo, tmp_path, two_items, "--gates", "investigation")))
+
+    one, two = _worktree(tmp_path, run_id, "item-1"), _worktree(tmp_path, run_id, "item-2")
+    (one / "a.txt").write_text("dirty one\n")
+    (two / "a.txt").write_text("dirty two\n")
+
+    _ok(_invoke("reset", run_id, "--item", "item-1", "--yes"))
+
+    assert (one / "a.txt").read_text() == "hello\n"
+    assert (two / "a.txt").read_text() == "dirty two\n"
+
+
+def test_reset_on_a_run_with_no_worktree_says_so(repo, tmp_path, db, stub, items_file):
+    run_id = _paused_run(repo, tmp_path, stub, items_file)
+    import shutil as _shutil
+
+    _shutil.rmtree(_worktree(tmp_path, run_id))
+    output = _ok(_invoke("reset", run_id, "--yes"))
+    assert "nothing to reset" in output.lower()
+
+
+# ---------------------------------------------------------------------------
+# rm: delete a run completely
+# ---------------------------------------------------------------------------
+
+
+def _branches(repo) -> str:
+    return subprocess.run(
+        ["git", "branch", "--list"], cwd=repo, capture_output=True, text=True, check=True
+    ).stdout
+
+
+def test_rm_removes_worktree_branch_directory_and_registry_rows(
+    repo, tmp_path, db, stub, items_file
+):
+    run_id = _paused_run(repo, tmp_path, stub, items_file)
+    assert f"orchestra/{run_id}/item-1" in _branches(repo)
+
+    output = _ok(_invoke("rm", run_id, "--yes"))
+
+    assert not (tmp_path / "runs" / run_id).exists()
+    assert f"orchestra/{run_id}/item-1" not in _branches(repo)
+    worktrees = subprocess.run(
+        ["git", "worktree", "list"], cwd=repo, capture_output=True, text=True, check=True
+    ).stdout
+    assert run_id not in worktrees
+    assert Store(db).get_run(run_id) is None
+    assert Store(db).list_items(run_id) == []
+    assert run_id not in _ok(_invoke("runs"))
+    assert run_id in output
+
+
+def test_rm_drops_the_checkpointer_threads(repo, tmp_path, db, stub, items_file):
+    run_id = _paused_run(repo, tmp_path, stub, items_file)
+    assert _ok(_invoke("show", run_id))
+
+    _ok(_invoke("rm", run_id, "--yes"))
+
+    gone = _invoke("show", run_id)
+    assert gone.exit_code != 0, "history survived the delete"
+    assert "unknown run" in gone.output
+
+
+def test_rm_keeps_the_branch_when_asked(repo, tmp_path, db, stub, items_file):
+    run_id = _paused_run(repo, tmp_path, stub, items_file)
+    _ok(_invoke("rm", run_id, "--yes", "--keep-branch"))
+    assert f"orchestra/{run_id}/item-1" in _branches(repo)
+    assert not (tmp_path / "runs" / run_id).exists()
+
+
+def test_rm_is_safe_when_the_worktree_was_deleted_by_hand(repo, tmp_path, db, stub, items_file):
+    import shutil as _shutil
+
+    run_id = _paused_run(repo, tmp_path, stub, items_file)
+    _shutil.rmtree(_worktree(tmp_path, run_id))
+
+    _ok(_invoke("rm", run_id, "--yes"))
+
+    assert not (tmp_path / "runs" / run_id).exists()
+    assert f"orchestra/{run_id}/item-1" not in _branches(repo)
+    assert Store(db).get_run(run_id) is None
+
+
+def test_rm_is_safe_when_the_whole_run_directory_is_gone(repo, tmp_path, db, stub, items_file):
+    import shutil as _shutil
+
+    run_id = _paused_run(repo, tmp_path, stub, items_file)
+    _shutil.rmtree(tmp_path / "runs" / run_id)
+
+    _ok(_invoke("rm", run_id, "--yes", "--runs-root", str(tmp_path / "runs")))
+
+    assert Store(db).get_run(run_id) is None
+
+
+def test_rm_refuses_while_the_run_is_alive(repo, tmp_path, db, stub, items_file):
+    run_id = _paused_run(repo, tmp_path, stub, items_file)
+    (tmp_path / "runs" / run_id / "run.pid").write_text(str(os.getpid()))
+
+    result = _invoke("rm", run_id, "--yes")
+
+    assert result.exit_code != 0
+    assert str(os.getpid()) in result.output
+    assert (tmp_path / "runs" / run_id).exists()
+    assert Store(db).get_run(run_id) is not None
+
+
+def test_rm_ignores_a_stale_pidfile(repo, tmp_path, db, stub, items_file):
+    run_id = _paused_run(repo, tmp_path, stub, items_file)
+    (tmp_path / "runs" / run_id / "run.pid").write_text(str(2**22 + 12345))
+    _ok(_invoke("rm", run_id, "--yes"))
+    assert Store(db).get_run(run_id) is None
+
+
+def test_rm_all_removes_every_run(repo, tmp_path, db, stub, items_file):
+    first = _paused_run(repo, tmp_path, stub, items_file)
+    second = _paused_run(repo, tmp_path, stub, items_file)
+    assert first != second
+
+    _ok(_invoke("rm", "--all", "--yes", "--runs-root", str(tmp_path / "runs")))
+
+    assert Store(db).list_runs() == []
+    for run_id in (first, second):
+        assert not (tmp_path / "runs" / run_id).exists()
+        assert f"orchestra/{run_id}/item-1" not in _branches(repo)
+
+
+def test_rm_all_refuses_if_any_run_is_alive(repo, tmp_path, db, stub, items_file):
+    first = _paused_run(repo, tmp_path, stub, items_file)
+    second = _paused_run(repo, tmp_path, stub, items_file)
+    (tmp_path / "runs" / second / "run.pid").write_text(str(os.getpid()))
+
+    result = _invoke("rm", "--all", "--yes", "--runs-root", str(tmp_path / "runs"))
+
+    assert result.exit_code != 0
+    assert second in result.output
+    assert Store(db).get_run(first) is not None, "--all must be all-or-nothing"
+    assert Store(db).get_run(second) is not None
+
+
+def test_rm_without_yes_requires_confirmation(repo, tmp_path, db, stub, items_file):
+    run_id = _paused_run(repo, tmp_path, stub, items_file)
+    declined = cli_runner.invoke(cli.app, ["rm", run_id], input="n\n")
+    assert declined.exit_code != 0
+    assert (tmp_path / "runs" / run_id).exists()
+    assert Store(db).get_run(run_id) is not None
+
+
+def test_rm_needs_a_run_id_or_all(db):
+    assert _invoke("rm").exit_code != 0
+    assert _invoke("rm", "r-1", "--all", "--yes").exit_code != 0
+
+
+def test_rm_refuses_a_run_id_that_escapes_the_runs_root(repo, tmp_path, db, stub, items_file):
+    """`run_id` reaches a filesystem path; it must never name anything outside runs_root."""
+    outside = tmp_path / "precious"
+    outside.mkdir()
+    (outside / "keep.txt").write_text("mine\n")
+
+    result = _invoke("rm", "../precious", "--yes", "--runs-root", str(tmp_path / "runs"))
+
+    assert result.exit_code != 0
+    assert (outside / "keep.txt").exists()
+
+
+# ---------------------------------------------------------------------------
+# the run lock: only one process may drive a run
+# ---------------------------------------------------------------------------
+
+_HOLD_LOCK = """
+import fcntl, os, sys, time
+lock, pidfile, ready = sys.argv[1:4]
+handle = open(lock, "a+")
+fcntl.flock(handle, fcntl.LOCK_EX)
+open(pidfile, "w").write(str(os.getpid()))
+open(ready, "w").write("held")
+time.sleep(120)
+"""
+
+
+@pytest.fixture
+def hold_lock(tmp_path):
+    """Hold `run.lock` from a *real* other process — an in-process fcntl call would not
+    prove the lock survives across processes, which is the whole point of it."""
+    import sys
+    import time
+
+    started = []
+
+    def _hold(run_id):
+        run_dir = tmp_path / "runs" / run_id
+        ready = run_dir / "lock.ready"
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                _HOLD_LOCK,
+                str(run_dir / "run.lock"),
+                str(run_dir / "run.pid"),
+                str(ready),
+            ]
+        )
+        started.append(proc)
+        deadline = time.time() + 10
+        while not ready.exists() and time.time() < deadline:
+            time.sleep(0.01)
+        assert ready.exists(), "helper never took the lock"
+        return proc
+
+    yield _hold
+    for proc in started:
+        proc.kill()
+        proc.wait()
+
+
+def test_a_second_pass_refuses_to_drive_a_locked_run(
+    repo, tmp_path, db, stub, items_file, hold_lock
+):
+    """Two concurrent passes drove the same worktree with two implement agents at once."""
+    run_id = _paused_run(repo, tmp_path, stub, items_file)
+    calls_before = stub.call_count
+    holder = hold_lock(run_id)
+
+    result = _invoke("resume", run_id, "--item", "item-1", "--decision", "approve")
+
+    assert result.exit_code != 0
+    assert str(holder.pid) in result.output
+    assert stub.call_count == calls_before, "the second pass ran agents anyway"
+
+
+def test_the_lock_is_takeable_once_the_holder_dies(repo, tmp_path, db, stub, items_file, hold_lock):
+    """flock is released by the kernel on process death, so a crash leaves no stuck run."""
+    run_id = _paused_run(repo, tmp_path, stub, items_file)
+    holder = hold_lock(run_id)
+    holder.kill()
+    holder.wait()
+
+    output = _ok(_invoke("resume", run_id, "--item", "item-1", "--decision", "approve"))
+
+    assert "done" in output
+    assert stub.call_count == 4
+
+
+def test_the_lock_is_released_when_a_pass_finishes(repo, tmp_path, db, stub, items_file):
+    stub.responses.extend(ROUND)
+    run_id = _run_id(_ok(_start(repo, tmp_path, items_file, "--gates", "")))
+    lock = tmp_path / "runs" / run_id / "run.lock"
+    assert lock.exists(), "the lock file itself stays; only the lock is dropped"
+
+    import fcntl
+
+    with lock.open("a+") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)  # would raise if still held
+        fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+# ---------------------------------------------------------------------------
+# config files
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def project_config(tmp_path, monkeypatch):
+    """A config file the CLI will find, with HOME pointed somewhere harmless."""
+    fake_home = tmp_path / "home"
+    (fake_home / ".orchestra").mkdir(parents=True)
+    monkeypatch.setattr("pathlib.Path.home", lambda: fake_home)
+    monkeypatch.chdir(tmp_path)
+    return tmp_path / "orchestra.toml"
+
+
+def test_config_supplies_defaults_when_no_flag_is_given(
+    repo, tmp_path, db, stub, items_file, project_config
+):
+    project_config.write_text(
+        f'[defaults]\nmax_iterations = 9\ngates = []\nruns_root = "{tmp_path / "from-config"}"\n'
+    )
+    stub.responses.extend(ROUND)
+    result = _invoke("run", "--repo", str(repo), "--items", str(items_file))
+    assert result.exit_code == 0, result.output
+    assert (tmp_path / "from-config").is_dir(), "runs_root from the config was ignored"
+
+
+def test_a_flag_still_beats_the_config(repo, tmp_path, db, stub, items_file, project_config):
+    project_config.write_text(f'[defaults]\nruns_root = "{tmp_path / "from-config"}"\n')
+    stub.responses.extend(ROUND)
+    result = _invoke(
+        "run",
+        "--repo",
+        str(repo),
+        "--items",
+        str(items_file),
+        "--runs-root",
+        str(tmp_path / "from-flag"),
+        "--gates",
+        "",
+    )
+    assert result.exit_code == 0, result.output
+    assert (tmp_path / "from-flag").is_dir()
+    assert not (tmp_path / "from-config").exists()
+
+
+def test_config_staffs_roles_and_the_flag_file_wins_per_role(
+    repo, tmp_path, db, stub, items_file, project_config
+):
+    """Layering is per role, so restaffing one from a file keeps the config's others."""
+    project_config.write_text(
+        '[agent_specs.investigate]\nvendor = "stub"\neffort = "low"\n'
+        '[agent_specs.implement]\nvendor = "stub"\neffort = "max"\n'
+    )
+    stub.responses.extend(ROUND)
+    result = _start(repo, tmp_path, items_file, "--gates", "")
+    assert result.exit_code == 0, result.output
+    efforts = {role_of_spec: c.spec.effort for role_of_spec, c in enumerate(stub.calls)}
+    assert "low" in efforts.values() and "max" in efforts.values()
+
+
+def test_config_prompt_overrides_reach_the_agent(
+    repo, tmp_path, db, stub, items_file, project_config
+):
+    project_config.write_text('[prompt_overrides]\ninvestigate = "ZEBRA-MARKER"\n')
+    stub.responses.extend(ROUND)
+    result = _start(repo, tmp_path, items_file, "--gates", "")
+    assert result.exit_code == 0, result.output
+    assert any("ZEBRA-MARKER" in c.bundle.system for c in stub.calls)
+
+
+def test_a_broken_config_is_a_bad_parameter_not_a_traceback(
+    repo, tmp_path, db, stub, items_file, project_config
+):
+    project_config.write_text("[defaults]\nmax_iteration = 5\n")
+    result = _invoke("run", "--repo", str(repo), "--items", str(items_file))
+    assert result.exit_code != 0
+    assert "max_iteration" in result.output
+
+
+def test_config_can_supply_the_repo(repo, tmp_path, db, stub, items_file, project_config):
+    """config.py allow-lists defaults.repo; if nothing read it, setting it would be
+    silently inert — the one place the module's loud-on-typo promise would not hold."""
+    project_config.write_text(f'[defaults]\nrepo = "{repo}"\ngates = []\n')
+    stub.responses.extend(ROUND)
+    result = _invoke("run", "--items", str(items_file), "--runs-root", str(tmp_path / "runs"))
+    assert result.exit_code == 0, result.output
+
+
+def test_a_missing_repo_everywhere_is_a_clear_error(tmp_path, db, items_file, project_config):
+    result = _invoke("run", "--items", str(items_file))
+    assert result.exit_code != 0
+    assert "--repo" in result.output
