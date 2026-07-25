@@ -166,6 +166,106 @@ def test_pending_returns_empty_for_run_without_checkpoints(client, db_path, runs
     assert client.get("/api/runs/r-1/pending").json() == {"pending": []}
 
 
+def test_pending_compiles_the_graph_once_across_polls(client, db_path, runs_root, monkeypatch):
+    """Compiling the graph is ~17ms of a 22ms request and the browser polls every 2s.
+
+    The absent-db case must stay uncached: the checkpointer is created by the run, so a
+    server started first would otherwise answer "no checkpoints" forever.
+    """
+    import orchestra.server as server
+
+    _seed(db_path, runs_root)
+    calls = []
+    real = server.build_run_graph
+    monkeypatch.setattr(server, "build_run_graph", lambda **kw: (calls.append(kw), real(**kw))[1])
+
+    assert client.get("/api/runs/r-1/pending").json() == {"pending": []}
+    assert calls == []
+
+    (db_path.parent / "checkpoints.db").touch()
+    assert client.get("/api/runs/r-1/pending").json() == {"pending": []}
+    assert client.get("/api/runs/r-1/pending").json() == {"pending": []}
+    assert len(calls) == 1
+
+
+def test_run_detail_is_conditional_on_an_etag(client, db_path, runs_root):
+    """~20KB re-sent 30x/minute per open tab, almost always byte-identical."""
+    _seed(db_path, runs_root)
+    first = client.get("/api/runs/r-1")
+    etag = first.headers["etag"]
+    assert etag
+
+    unchanged = client.get("/api/runs/r-1", headers={"If-None-Match": etag})
+    assert unchanged.status_code == 304
+    assert unchanged.content == b""
+
+    (runs_root / "r-1" / "i-1" / "logs" / "implement.v1.meta.json").write_text(
+        json.dumps({"role": "implement", "iteration": 1, "pid": 1, "exit_code": 0})
+    )
+    changed = client.get("/api/runs/r-1", headers={"If-None-Match": etag})
+    assert changed.status_code == 200
+    assert changed.headers["etag"] != etag
+
+
+def test_run_detail_etag_ignores_growing_logs(client, db_path, runs_root):
+    """Log bytes reach the browser over /api/tail, never through this payload. Tagging
+    them would bust the tag on every append — i.e. constantly, and exactly while someone
+    is watching, which is the case the tag exists for."""
+    _seed(db_path, runs_root)
+    etag = client.get("/api/runs/r-1").headers["etag"]
+    with (runs_root / "r-1" / "i-1" / "logs" / "investigate.v1.log").open("a") as fh:
+        fh.write("more output\n")
+    assert client.get("/api/runs/r-1", headers={"If-None-Match": etag}).status_code == 304
+
+
+def test_run_detail_etag_tracks_a_registry_update(client, db_path, runs_root):
+    """An item's phase can change without a single meta file being rewritten."""
+    _seed(db_path, runs_root)
+    etag = client.get("/api/runs/r-1").headers["etag"]
+    store = Store(db_path)
+    store.upsert_item(item_id="i-1", run_id="r-1", status="implementing", phase="implementation")
+    assert client.get("/api/runs/r-1", headers={"If-None-Match": etag}).status_code == 200
+
+
+def test_run_detail_etag_tracks_whether_the_run_is_alive(client, db_path, runs_root):
+    """A driving process can die without touching a single file under the run dir."""
+    import os
+
+    _seed(db_path, runs_root)
+    (runs_root / "r-1" / "run.pid").write_text(str(os.getpid()))
+    alive = client.get("/api/runs/r-1")
+    assert alive.json()["run"]["alive"] is True
+    (runs_root / "r-1" / "run.pid").write_text("99999999")
+    after = client.get("/api/runs/r-1", headers={"If-None-Match": alive.headers["etag"]})
+    assert after.status_code == 200
+    assert after.json()["run"]["alive"] is False
+
+
+def test_list_runs_reports_what_is_running_now(client, db_path, runs_root):
+    """Parallelism here is across runs, so the sidebar is the only place it is visible."""
+    import os
+
+    _seed(db_path, runs_root)
+    logs = runs_root / "r-1" / "i-1" / "logs"
+    meta = json.loads((logs / "investigate.v1.meta.json").read_text())
+    meta["pid"] = os.getpid()
+    (logs / "investigate.v1.meta.json").write_text(json.dumps(meta))
+    (row,) = client.get("/api/runs").json()
+    assert row["running"] == [
+        {
+            "item_id": "i-1",
+            "role": "investigate",
+            "iteration": 1,
+            "started_at": "2026-07-25T00:00:00+00:00",
+        }
+    ]
+
+
+def test_list_runs_reports_nothing_running_when_nothing_is(client, db_path, runs_root):
+    _seed(db_path, runs_root)  # seeded meta has a dead pid
+    assert client.get("/api/runs").json()[0]["running"] == []
+
+
 # ---------------------------------------------------------------------------
 # SSE tail
 # ---------------------------------------------------------------------------
@@ -295,6 +395,109 @@ def test_resume_rejects_a_decision_the_cli_would_refuse(client, monkeypatch):
     monkeypatch.setattr(server, "SPAWN", lambda argv: 1)
     bad = client.post("/api/runs/r-1/resume", json={"item": "i-1", "decision": "yolo"})
     assert bad.status_code == 422
+
+
+def test_resume_409s_while_a_pass_is_already_running(client, db_path, runs_root, monkeypatch):
+    """Two concurrent passes duplicate agent calls and put two implementers in one
+    worktree. /pending reads the parent thread's `results`, which only commit when a
+    pass ends, so a stale-but-live pending row is on screen for the whole pass."""
+    import os
+
+    import orchestra.server as server
+
+    spawned = []
+    monkeypatch.setattr(server, "SPAWN", lambda argv: spawned.append(argv) or 1)
+    _seed(db_path, runs_root)
+    (runs_root / "r-1" / "run.pid").write_text(str(os.getpid()))
+    blocked = client.post("/api/runs/r-1/resume", json={"item": "i-1", "decision": "approve"})
+    assert blocked.status_code == 409
+    assert spawned == []
+
+
+def test_reset_spawns_the_cli(client, db_path, runs_root, monkeypatch):
+    import orchestra.server as server
+
+    spawned = []
+    monkeypatch.setattr(server, "SPAWN", lambda argv: spawned.append(argv) or 1)
+    _seed(db_path, runs_root)
+    assert client.post("/api/runs/r-1/reset", json={"item": "i-1"}).status_code == 200
+    (argv,) = spawned
+    assert argv[:3] == ["orchestra", "reset", "r-1"]
+    assert argv[argv.index("--item") : argv.index("--item") + 2] == ["--item", "i-1"]
+    assert "--yes" in argv
+
+
+def test_reset_without_an_item_covers_the_whole_run(client, db_path, runs_root, monkeypatch):
+    import orchestra.server as server
+
+    spawned = []
+    monkeypatch.setattr(server, "SPAWN", lambda argv: spawned.append(argv) or 1)
+    _seed(db_path, runs_root)
+    assert client.post("/api/runs/r-1/reset").status_code == 200
+    (argv,) = spawned
+    assert argv == ["orchestra", "reset", "r-1", "--yes"]
+
+
+def test_reset_409s_while_the_run_is_alive(client, db_path, runs_root, monkeypatch):
+    """Resetting a worktree under a running implementer is data loss."""
+    import os
+
+    import orchestra.server as server
+
+    spawned = []
+    monkeypatch.setattr(server, "SPAWN", lambda argv: spawned.append(argv) or 1)
+    _seed(db_path, runs_root)
+    (runs_root / "r-1" / "run.pid").write_text(str(os.getpid()))
+    assert client.post("/api/runs/r-1/reset", json={"item": "i-1"}).status_code == 409
+    assert spawned == []
+
+
+def test_delete_run_spawns_the_cli(client, db_path, runs_root, monkeypatch):
+    import orchestra.server as server
+
+    spawned = []
+    monkeypatch.setattr(server, "SPAWN", lambda argv: spawned.append(argv) or 1)
+    _seed(db_path, runs_root)
+    assert client.delete("/api/runs/r-1").status_code == 200
+    (argv,) = spawned
+    assert argv == ["orchestra", "rm", "r-1", "--yes"]
+
+
+def test_delete_run_can_keep_the_branch(client, db_path, runs_root, monkeypatch):
+    import orchestra.server as server
+
+    spawned = []
+    monkeypatch.setattr(server, "SPAWN", lambda argv: spawned.append(argv) or 1)
+    _seed(db_path, runs_root)
+    assert client.delete("/api/runs/r-1", params={"keep_branch": True}).status_code == 200
+    (argv,) = spawned
+    assert "--keep-branch" in argv
+
+
+def test_delete_409s_while_the_run_is_alive(client, db_path, runs_root, monkeypatch):
+    import os
+
+    import orchestra.server as server
+
+    spawned = []
+    monkeypatch.setattr(server, "SPAWN", lambda argv: spawned.append(argv) or 1)
+    _seed(db_path, runs_root)
+    (runs_root / "r-1" / "run.pid").write_text(str(os.getpid()))
+    assert client.delete("/api/runs/r-1").status_code == 409
+    assert spawned == []
+
+
+def test_delete_logs_outside_the_run_directory(client, db_path, runs_root, monkeypatch):
+    """`orchestra rm` removes runs/<id>/. A launch log written into that directory would
+    recreate it, and list_runs would then show the deleted run as a permanent "starting"
+    ghost. Real _spawn_detached here — creating the log dir is the behaviour under test.
+    """
+    _seed(db_path, runs_root)
+    monkeypatch.setattr(
+        "orchestra.server.subprocess.Popen", lambda *a, **kw: type("P", (), {"pid": 1})()
+    )
+    assert client.delete("/api/runs/r-2").status_code == 200
+    assert not (runs_root / "r-2").exists()
 
 
 def test_kill_writes_marker_and_signals(client, db_path, runs_root):

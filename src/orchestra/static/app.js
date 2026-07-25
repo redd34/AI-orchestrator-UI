@@ -15,14 +15,28 @@ const state = {
   selected: null,   // {itemId, inv, artifacts}
   tab: "output",
   tail: null,       // active EventSource
-  busy: false,      // a poll is in flight; do not stack another
+  busy: false,      // a run poll is in flight; do not stack another
+  runsBusy: false,  // ditto for the sidebar poll
+  detail: null,     // last /api/runs/{id} payload, re-rendered as-is on a 304
+  detailEtag: null,
+  // A resume takes a second or two to write run.pid, and until it does the run still
+  // reports itself idle. Without this window the gate buttons come back enabled on the
+  // very next poll and a second pass can be launched into the same worktree.
+  resumeGuardUntil: 0,
 };
 
 const $ = (sel) => document.querySelector(sel);
 
+const runPath = (suffix = "") => `/api/runs/${encodeURIComponent(state.runId)}${suffix}`;
+
 const api = async (path, opts) => {
   const res = await fetch(path, opts);
-  if (!res.ok) throw new Error(`${res.status} ${await res.text()}`);
+  if (!res.ok) {
+    const body = await res.text();
+    let detail = body;
+    try { detail = String(JSON.parse(body).detail ?? body); } catch { /* not json */ }
+    throw new Error(`${res.status} ${detail}`);
+  }
   return res.headers.get("content-type")?.includes("json") ? res.json() : res.text();
 };
 
@@ -37,16 +51,31 @@ function el(tag, cls, text) {
 /* ---- runs sidebar ------------------------------------------------------ */
 
 async function refreshRuns() {
-  const runs = await api("/api/runs").catch(() => null);
+  if (state.runsBusy) return;  // a slow response must not stack the next poll behind it
+  state.runsBusy = true;
+  let runs;
+  try {
+    runs = await api("/api/runs").catch(() => null);
+  } finally {
+    state.runsBusy = false;
+  }
   if (!runs) return;
   const list = $("#run-list");
   list.replaceChildren(...runs.map((run) => {
     const li = el("li", run.run_id === state.runId ? "selected" : "");
+    li.dataset.runId = run.run_id;
     const dot = el("span", "dot", run.alive ? "●" : run.status === "paused" ? "⏸" : "·");
     dot.classList.add(run.alive ? "alive" : run.status === "paused" ? "paused" : "idle");
     li.append(dot, el("span", null, run.run_id), document.createElement("br"));
     li.append(el("small", null,
       `${run.status ?? "-"} — ${(run.goal ?? run.target_repo ?? "").slice(0, 40)}`));
+    // Parallelism here is across runs, so the sidebar is the only place the concurrency
+    // model is visible at all.
+    for (const inv of run.running ?? []) {
+      li.append(document.createElement("br"));
+      li.append(el("small", "running-now",
+        `▸ ${inv.item_id} ${inv.role} v${inv.iteration} ${sinceStarted(inv.started_at)}`));
+    }
     li.onclick = () => { selectRun(run.run_id); };
     return li;
   }));
@@ -55,9 +84,14 @@ async function refreshRuns() {
 function selectRun(runId) {
   state.runId = runId;
   state.selected = null;
+  state.detail = null;
+  state.detailEtag = null;
   $("#detail-header").textContent = "";
   $("#detail-body").textContent = "select an invocation";
   stopTail();
+  for (const li of document.querySelectorAll("#run-list li")) {
+    li.classList.toggle("selected", li.dataset.runId === runId);
+  }
   refreshRun();
   refreshRuns();
 }
@@ -67,42 +101,142 @@ function selectRun(runId) {
 const GLYPH = (inv) => inv.running ? ["●", "running"]
   : inv.exit_code === 0 ? ["✓", "ok"] : ["!", "bad"];
 
+/** Compact h/m/s. Returns "" for anything unparseable rather than "NaN". */
+function fmtDuration(ms) {
+  if (!Number.isFinite(ms) || ms < 0) return "";
+  const s = Math.floor(ms / 1000);
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m${String(s % 60).padStart(2, "0")}s`;
+  return `${Math.floor(m / 60)}h${String(m % 60).padStart(2, "0")}m`;
+}
+
+function sinceStarted(startedAt) {
+  const start = Date.parse(startedAt ?? "");
+  return Number.isNaN(start) ? "" : fmtDuration(Date.now() - start);
+}
+
+/** Wall-clock cost of one invocation; elapsed-so-far while it is still running. */
+function invDuration(inv) {
+  const start = Date.parse(inv.started_at ?? "");
+  if (Number.isNaN(start)) return "";
+  const end = inv.finished_at ? Date.parse(inv.finished_at) : Date.now();
+  return Number.isNaN(end) ? "" : fmtDuration(end - start);
+}
+
+/** The run detail, revalidated with its ETag: a 304 means "render what you had". */
+async function fetchDetail() {
+  const res = await fetch(runPath(), {
+    headers: state.detailEtag ? { "if-none-match": state.detailEtag } : {},
+  });
+  if (res.status === 304) return state.detail;
+  if (!res.ok) return null;
+  state.detailEtag = res.headers.get("etag");
+  return res.json();
+}
+
 async function refreshRun() {
   if (!state.runId || state.busy) return;
   state.busy = true;
+  const runId = state.runId;
   try {
     const [detail, pending] = await Promise.all([
-      api(`/api/runs/${state.runId}`).catch(() => null),
-      api(`/api/runs/${state.runId}/pending`).catch(() => ({ pending: [] })),
+      fetchDetail().catch(() => null),
+      api(runPath("/pending")).catch(() => ({ pending: [] })),
     ]);
-    if (!detail) return;
-    $("#run-title").textContent =
-      `${state.runId} — ${detail.run.status ?? ""}${detail.run.alive ? " (running)" : ""}`;
-    renderPending(pending.pending ?? []);
-    renderItems(detail.items ?? [], detail.launch_log);
+    if (!detail || state.runId !== runId) return;  // the user moved on mid-flight
+    state.detail = detail;
+    renderRunHeader(detail);
+    renderPending(pending.pending ?? [], detail.run.alive);
+    renderItems(detail.items ?? []);
   } finally {
     state.busy = false;
   }
 }
 
-function renderItems(items, launchLog) {
+function renderRunHeader(detail) {
+  $("#run-title").textContent =
+    `${state.runId} — ${detail.run.status ?? ""}${detail.run.alive ? " (running)" : ""}`;
+  const actions = $("#run-actions");
+  actions.replaceChildren();
+  // Permanent, not only while the item list is empty: a failed item's error message
+  // lands in the run's own stdout, and that is exactly when items do exist.
+  const link = el("a", null, "launch log");
+  link.href = "#";
+  link.onclick = (event) => {
+    event.preventDefault();
+    selectFile(detail.launch_log, "launch log");
+  };
+  const del = el("button", "danger", "delete run");
+  del.onclick = () => deleteRun(detail);
+  actions.append(link, del);
+}
+
+async function deleteRun(detail) {
+  const runId = state.runId;
+  const branches = (detail.items ?? []).map((i) => i.branch).filter(Boolean);
+  if (!confirm(
+    `Delete run ${runId} completely?\n\n` +
+    `This removes its git worktree(s)` +
+    (branches.length ? ` and branch(es) ${branches.join(", ")}` : "") +
+    `, everything under runs/${runId}/ (logs, prompts, artifacts), its registry rows ` +
+    `and its checkpointer threads.\n\n` +
+    `The run cannot be resumed or inspected afterwards. This cannot be undone.`)) return;
+  try {
+    await api(runPath(), { method: "DELETE" });
+  } catch (err) {
+    alert(`delete failed: ${err.message}`);
+    return;
+  }
+  state.runId = null;
+  state.selected = null;
+  state.detail = null;
+  state.detailEtag = null;
+  stopTail();
+  $("#run-title").textContent = "select a run";
+  $("#run-actions").replaceChildren();
+  $("#pending-box").replaceChildren();
+  $("#item-tree").replaceChildren();
+  $("#detail-header").textContent = "";
+  $("#detail-body").textContent = "select an invocation";
+  setTimeout(refreshRuns, 1200);  // the CLI needs a moment to finish tearing it down
+}
+
+async function resetItem(item) {
+  if (!confirm(
+    `Discard every uncommitted agent change for ${item.item_id}?\n\n` +
+    (item.worktree_path ? `${item.worktree_path}\n\n` : "") +
+    `The worktree is reset to the run's base ref: anything the agents wrote and did not ` +
+    `commit is lost. The run, its logs and its artifacts are kept.\n\n` +
+    `This cannot be undone.`)) return;
+  await api(runPath("/reset"), {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ item: item.item_id }),
+  }).catch((err) => alert(`reset failed: ${err.message}`));
+  setTimeout(refreshRun, 1200);
+}
+
+function renderItems(items) {
   const tree = $("#item-tree");
   if (!items.length) {
-    const empty = el("div", "empty", "no work items yet — ");
-    const link = el("a", null, "launch log");
-    link.href = "#";
-    link.onclick = (event) => {
-      event.preventDefault();
-      selectFile(launchLog, "launch log");
-    };
-    empty.append(link);
-    tree.replaceChildren(empty);
+    tree.replaceChildren(el("div", "empty", "no work items yet"));
     return;
   }
   tree.replaceChildren(...items.map((item) => {
     const div = el("div", "item");
     const head = el("div", "head", `${item.item_id} ${item.title ?? ""}`);
     head.append(el("span", "status", ` · ${item.status ?? ""} · ${item.phase ?? ""}`));
+    // The branch is the one string a user who just approved the final gate wants to
+    // paste into a terminal; the worktree path is on hover for the same reason.
+    if (item.branch) {
+      const branch = el("code", "branch", item.branch);
+      if (item.worktree_path) branch.title = item.worktree_path;
+      head.append(document.createTextNode(" "), branch);
+    }
+    const reset = el("button", "reset", "reset changes");
+    reset.onclick = (event) => { event.stopPropagation(); resetItem(item); };
+    head.append(reset);
     div.append(head);
     for (const inv of item.invocations ?? []) {
       div.append(invocationRow(item, inv));
@@ -121,24 +255,30 @@ function invocationRow(item, inv) {
     el("span", null, `${inv.role} v${inv.iteration}`),
     el("small", null, `${inv.vendor ?? ""} ${inv.model ?? ""}`),
   );
+  const took = invDuration(inv);
+  if (took) row.append(el("small", "took", took));
   if (inv.running) {
     const kill = el("button", "kill", "kill");
     kill.onclick = async (event) => {
       event.stopPropagation();
       if (!confirm(`Kill ${inv.role} v${inv.iteration}? You'll then choose retry/skip/abort.`)) return;
       kill.disabled = true;
-      await api(`/api/runs/${state.runId}/items/${item.item_id}/kill`, { method: "POST" })
+      await api(runPath(`/items/${encodeURIComponent(item.item_id)}/kill`), { method: "POST" })
         .catch((err) => alert(`kill failed: ${err.message}`));
       setTimeout(refreshRun, 800);
     };
     row.append(kill);
   }
-  row.onclick = () => select(item, inv);
+  row.onclick = () => select(item, inv, row);
   return row;
 }
 
-function renderPending(rows) {
+function renderPending(rows, alive) {
   const box = $("#pending-box");
+  // A resume pass only commits its results when it *ends*, so every one of these rows
+  // is stale for the whole minutes-long duration of a pass while still offering live
+  // buttons. Disabling per click cannot work: this list is rebuilt every two seconds.
+  const locked = Boolean(alive) || Date.now() < state.resumeGuardUntil;
   box.replaceChildren(...rows.map(({ item_id, interrupt }) => {
     const div = el("div", "pending");
     const who = item_id ?? "the item list";
@@ -163,15 +303,21 @@ function renderPending(rows) {
     for (const option of interrupt.options ?? ["approve", "abort"]) {
       if (option === "edit") continue;  // needs a new item list; only Studio can supply one
       const btn = el("button", null, option);
+      btn.disabled = locked;
       btn.onclick = async () => {
         btn.disabled = true;
+        state.resumeGuardUntil = Date.now() + 10000;
         const body = { decision: option };
         if (item_id) body.item = item_id;
-        await api(`/api/runs/${state.runId}/resume`, {
+        await api(runPath("/resume"), {
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify(body),
-        }).catch((err) => { alert(`resume failed: ${err.message}`); btn.disabled = false; });
+        }).catch((err) => {
+          alert(`resume failed: ${err.message}`);
+          state.resumeGuardUntil = 0;
+        });
+        refreshRun();
         setTimeout(refreshRun, 1500);
       };
       actions.append(btn);
@@ -179,17 +325,37 @@ function renderPending(rows) {
     div.append(actions);
     return div;
   }));
+  if (locked && rows.length) {
+    box.prepend(el("div", "pass-running", "⏵ a pass is running — actions resume when it ends"));
+  }
 }
 
 /* ---- detail pane: output / prompt / artifact --------------------------- */
 
-function select(item, inv) {
+function select(item, inv, row) {
   state.selected = { itemId: item.item_id, inv, artifacts: item.artifacts ?? [] };
-  $("#detail-header").textContent =
-    `${item.item_id} · ${inv.role} v${inv.iteration} · ${inv.vendor ?? "?"} ` +
-    `${inv.model ?? ""} · ${inv.running ? "running" : `exit ${inv.exit_code}`}`;
+  // Repaint the highlight in place. A full refreshRun() here cost a round trip and a
+  // rebuild of the whole tree just to move one CSS class.
+  for (const other of document.querySelectorAll("#item-tree .inv.selected")) {
+    other.classList.remove("selected");
+  }
+  row?.classList.add("selected");
+
+  const took = invDuration(inv);
+  const facts = [
+    `${item.item_id} · ${inv.role} v${inv.iteration}`,
+    [inv.vendor ?? "?", inv.model, inv.effort, inv.sandbox].filter(Boolean).join(" "),
+    inv.running ? `running${took ? ` ${took}` : ""}` : `exit ${inv.exit_code}${took ? ` in ${took}` : ""}`,
+  ];
+  const header = $("#detail-header");
+  header.replaceChildren(el("div", null, facts.join(" · ")));
+  // The command line is what you actually want the moment a vendor CLI misbehaves.
+  if (Array.isArray(inv.argv) && inv.argv.length) {
+    const argv = el("small", "argv", inv.argv.join(" "));
+    argv.title = inv.argv.join(" ");
+    header.append(argv);
+  }
   renderTab();
-  refreshRun();
 }
 
 async function selectFile(path, label) {

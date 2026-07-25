@@ -10,17 +10,21 @@ never hardcoded. Invocations are whatever `(role, iteration)` tuples exist in `l
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
+import hashlib
 import json
 import os
 import re
 import signal
+import sqlite3
 import subprocess
+import threading
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
-from fastapi import FastAPI, HTTPException
+import anyio
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from langgraph.checkpoint.sqlite import SqliteSaver
@@ -42,6 +46,11 @@ _KEEPALIVE_EVERY = 30
 
 # Test seam, like cli.RUNNER_FACTORY: tests inject a recorder; None = real detached spawn.
 SPAWN: Callable[[list[str]], int] | None = None
+
+# Parsed meta files, keyed by (path, mtime_ns, size). Bounded because a long-lived
+# server accumulates one entry per rewrite of every meta file it has ever seen.
+_META_CACHE: dict[tuple[str, int, int], dict] = {}
+_META_CACHE_MAX = 4096
 
 
 def _spawn_detached(argv: list[str], log_to: Path) -> int:
@@ -124,6 +133,42 @@ class ResumeRequest(BaseModel):
         return value
 
 
+class ResetRequest(BaseModel):
+    item: str | None = None
+
+
+def _read_meta(meta_file: Path) -> dict | None:
+    """Parse a meta file, memoised on (path, mtime, size).
+
+    The browser polls every two seconds and a finished invocation's meta never changes
+    again, so re-parsing every file on every poll is almost pure waste — the identity
+    triple is what makes skipping it safe rather than merely fast.
+    """
+    try:
+        stat = meta_file.stat()
+    except OSError:
+        return None
+    key = (str(meta_file), stat.st_mtime_ns, stat.st_size)
+    cached = _META_CACHE.get(key)
+    if cached is not None:
+        return cached
+    try:
+        meta = json.loads(meta_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        # meta.json is rewritten on exit; a torn read is a transient, and the next poll
+        # two seconds later gets it. Dropping the row beats a 500 — and never caching a
+        # failure means the retry actually happens.
+        return None
+    if not isinstance(meta, dict):
+        return None
+    if len(_META_CACHE) >= _META_CACHE_MAX:
+        # Keys are versioned by mtime, so entries are never reused after a rewrite.
+        # Dropping the lot is cheaper than tracking recency for a pure read cache.
+        _META_CACHE.clear()
+    _META_CACHE[key] = meta
+    return meta
+
+
 def _invocations(item_dir: Path) -> list[dict]:
     """Every agent invocation an item has made, discovered from its meta files.
 
@@ -138,13 +183,8 @@ def _invocations(item_dir: Path) -> list[dict]:
         match = _META_NAME.match(meta_file.name)
         if not match:
             continue
-        try:
-            meta = json.loads(meta_file.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            # meta.json is rewritten on exit; a torn read is a transient, and the next
-            # poll two seconds later gets it. Dropping the row beats a 500.
-            continue
-        if not isinstance(meta, dict):
+        meta = _read_meta(meta_file)
+        if meta is None:
             continue
         stem = meta_file.name.removesuffix(".meta.json")
         running = meta.get("exit_code") is None and pid_alive(int(meta.get("pid") or 0))
@@ -168,6 +208,9 @@ def create_app(runs_root: Path, db_path: Path | None = None) -> FastAPI:
     app = FastAPI(title="agent-orchestra")
     static_dir = Path(__file__).parent / "static"
 
+    _graph_cache: dict[str, Any] = {}
+    _graph_lock = threading.Lock()
+
     def _store() -> Store:
         store = Store(db)
         store.init_schema()
@@ -186,6 +229,52 @@ def create_app(runs_root: Path, db_path: Path | None = None) -> FastAPI:
             return pid_alive(int(pidfile.read_text().strip()))
         except (OSError, ValueError):
             return False
+
+    def _running_now(run_id: str) -> list[dict]:
+        """The live invocations of one run, for the cross-run "what is running" view.
+
+        Parallelism in this product is across runs, so the sidebar is the only place the
+        concurrency model is visible at all.
+        """
+        run_dir = runs_root / run_id
+        if not run_dir.is_dir():
+            return []
+        out: list[dict] = []
+        for item_dir in sorted(run_dir.iterdir()):
+            if not item_dir.is_dir():
+                continue
+            out += [
+                {
+                    "item_id": item_dir.name,
+                    "role": inv["role"],
+                    "iteration": inv["iteration"],
+                    "started_at": inv.get("started_at"),
+                }
+                for inv in _invocations(item_dir)
+                if inv["running"]
+            ]
+        return out
+
+    def _pending_graph() -> Any | None:
+        """The compiled run graph, built once and kept for the server's lifetime.
+
+        Compiling costs ~17ms of a ~22ms request and the browser polls this every two
+        seconds per open tab. The graph is stateless apart from the checkpointer, and
+        `SqliteSaver` routes every statement through an internal lock over a connection
+        opened with `check_same_thread=False`, so one instance can back every request.
+
+        Returns None while the checkpointer does not exist yet — that is a state the run
+        leaves, not a permanent one, so it is deliberately never cached.
+        """
+        checkpoint_db = db.parent / "checkpoints.db"
+        if not checkpoint_db.exists():
+            return None
+        with _graph_lock:
+            if _graph_cache.get("graph") is None:
+                conn = sqlite3.connect(str(checkpoint_db), check_same_thread=False)
+                _graph_cache["conn"] = conn
+                _graph_cache["graph"] = build_run_graph(checkpointer=SqliteSaver(conn))
+            return _graph_cache["graph"]
 
     def _finished(log_path: Path) -> bool:
         """Whether a tail of `log_path` can stop.
@@ -213,6 +302,7 @@ def create_app(runs_root: Path, db_path: Path | None = None) -> FastAPI:
         rows = _store().list_runs()
         for row in rows:
             row["alive"] = _run_alive(row["run_id"])
+            row["running"] = _running_now(row["run_id"])
         # A run that was launched a second ago has a directory but no registry row yet:
         # the driving process writes that row. Showing it as "starting" is the
         # difference between the UI reacting to the launch button and looking broken.
@@ -223,6 +313,7 @@ def create_app(runs_root: Path, db_path: Path | None = None) -> FastAPI:
                     "run_id": d.name,
                     "status": "starting",
                     "alive": _run_alive(d.name),
+                    "running": _running_now(d.name),
                     "goal": None,
                     "target_repo": None,
                 }
@@ -233,7 +324,7 @@ def create_app(runs_root: Path, db_path: Path | None = None) -> FastAPI:
         return rows
 
     @app.get("/api/runs/{run_id}")
-    def run_detail(run_id: str) -> dict:
+    def run_detail(run_id: str, request: Request, response: Response) -> Any:
         run_dir = _safe(runs_root / run_id)
         store = _store()
         run = store.get_run(run_id)
@@ -241,8 +332,29 @@ def create_app(runs_root: Path, db_path: Path | None = None) -> FastAPI:
             if not run_dir.is_dir():
                 raise HTTPException(status_code=404, detail=f"unknown run {run_id}")
             run = {"run_id": run_id, "status": "starting"}
-        run["alive"] = _run_alive(run_id)
+        alive = _run_alive(run_id)
         items = store.list_items(run_id)
+
+        # ~20KB re-sent 30x/minute per open tab, almost always byte-identical.
+        #
+        # The tag covers exactly what the payload contains — the two registry rows'
+        # updated_at, the meta files, and liveness — and deliberately not the logs. A
+        # max-mtime walk of the whole run directory would be busted by every append to
+        # a growing log, i.e. constantly, and precisely while someone is watching; log
+        # bytes reach the browser over /api/tail, never through this payload. Liveness
+        # is in the tag because a driving process can die without touching any file.
+        newest = 0
+        for meta_file in run_dir.glob("*/logs/*.meta.json"):
+            with contextlib.suppress(OSError):
+                newest = max(newest, meta_file.stat().st_mtime_ns)
+        stamps = [str(run.get("updated_at")), str(alive), str(newest)]
+        stamps += [str(item.get("updated_at")) for item in items]
+        etag = f'"{hashlib.sha256(chr(0).join(stamps).encode()).hexdigest()[:32]}"'
+        response.headers["ETag"] = etag
+        if request.headers.get("if-none-match") == etag:
+            return Response(status_code=304, headers={"ETag": etag})
+
+        run["alive"] = alive
         for item in items:
             item["invocations"] = _invocations(run_dir / item["item_id"])
         return {"run": run, "items": items, "launch_log": str(run_dir / "launch.log")}
@@ -255,18 +367,16 @@ def create_app(runs_root: Path, db_path: Path | None = None) -> FastAPI:
         `item_id: null` is the run's own items gate, which lives on the parent thread
         and never appears in `results`.
         """
-        checkpoint_db = db.parent / "checkpoints.db"
-        if not checkpoint_db.exists():
+        graph = _pending_graph()
+        if graph is None:
             return {"pending": []}
-        with SqliteSaver.from_conn_string(str(checkpoint_db)) as checkpointer:
-            graph = build_run_graph(checkpointer=checkpointer)
-            snapshot = graph.get_state({"configurable": {"thread_id": run_id}})
-            values = dict(snapshot.values or {})
-            parent = [
-                {"item_id": None, "interrupt": dict(i.value or {})}
-                for task in snapshot.tasks or ()
-                for i in task.interrupts or ()
-            ]
+        snapshot = graph.get_state({"configurable": {"thread_id": run_id}})
+        values = dict(snapshot.values or {})
+        parent = [
+            {"item_id": None, "interrupt": dict(i.value or {})}
+            for task in snapshot.tasks or ()
+            for i in task.interrupts or ()
+        ]
         rows = [
             {"item_id": row["item_id"], "interrupt": row["interrupt"]}
             for row in latest_results(values)
@@ -285,27 +395,31 @@ def create_app(runs_root: Path, db_path: Path | None = None) -> FastAPI:
     def tail(path: str) -> StreamingResponse:
         target = _safe(path)
 
+        def _read_since(offset: int) -> tuple[str, int]:
+            if not target.exists():
+                return "", offset
+            with target.open("r", encoding="utf-8", errors="replace") as fh:
+                fh.seek(offset)
+                return fh.read(), fh.tell()
+
         async def _gen():
             offset = 0
             idle = 0
             while True:
-                chunk = ""
-                if target.exists():
-                    with target.open("r", encoding="utf-8", errors="replace") as fh:
-                        fh.seek(offset)
-                        chunk = fh.read()
-                        offset = fh.tell()
+                # Blocking file I/O off the event loop: every open tail otherwise stalls
+                # every other request twice a second.
+                chunk, offset = await anyio.to_thread.run_sync(_read_since, offset)
                 if chunk:
                     idle = 0
                     yield f"data: {json.dumps({'chunk': chunk})}\n\n"
                     continue  # drain fast while there is content
-                if _finished(target):
+                if await anyio.to_thread.run_sync(_finished, target):
                     yield "event: eof\ndata: {}\n\n"
                     return
                 idle += 1
                 if idle % _KEEPALIVE_EVERY == 0:
                     yield ": keepalive\n\n"
-                await asyncio.sleep(_POLL_S)
+                await anyio.sleep(_POLL_S)
 
         return StreamingResponse(_gen(), media_type="text/event-stream")
 
@@ -348,12 +462,47 @@ def create_app(runs_root: Path, db_path: Path | None = None) -> FastAPI:
     @app.post("/api/runs/{run_id}/resume")
     def resume_run(run_id: str, request: ResumeRequest) -> dict:
         run_dir = _safe(runs_root / run_id)
+        # Two concurrent passes duplicate agent calls and put two implementers in the
+        # same git worktree. /pending reads the parent thread's `results`, which only
+        # commit when a pass *ends*, so a stale row with live buttons stays on screen
+        # for the entire duration of one — this is what stops the second click.
+        if _run_alive(run_id):
+            raise HTTPException(status_code=409, detail="a pass is already running for this run")
         argv = ["orchestra", "resume", run_id, "--decision", request.decision]
         if request.item:
             argv += ["--item", request.item]
         if request.decision == "more":
             argv += ["--extra", str(request.extra)]
         _spawn_detached(argv, run_dir / "launch.log")
+        return {"spawned": True}
+
+    @app.post("/api/runs/{run_id}/reset")
+    def reset_run(run_id: str, request: ResetRequest | None = None) -> dict:
+        """Discard uncommitted agent changes in the worktree(s); keep the run."""
+        run_dir = _safe(runs_root / run_id)
+        if _run_alive(run_id):
+            raise HTTPException(
+                status_code=409, detail="run is alive; resetting now would lose work"
+            )
+        argv = ["orchestra", "reset", run_id]
+        if request and request.item:
+            argv += ["--item", request.item]
+        argv += ["--yes"]
+        _spawn_detached(argv, run_dir / "launch.log")
+        return {"spawned": True}
+
+    @app.delete("/api/runs/{run_id}")
+    def remove_run(run_id: str, keep_branch: bool = False) -> dict:
+        """Delete the run entirely: worktrees, branches, artifacts, registry rows."""
+        _safe(runs_root / run_id)
+        if _run_alive(run_id):
+            raise HTTPException(status_code=409, detail="run is alive; stop it before deleting")
+        argv = ["orchestra", "rm", run_id, "--yes"]
+        if keep_branch:
+            argv += ["--keep-branch"]
+        # Deliberately not runs/<id>/launch.log: `rm` deletes that directory, and
+        # recreating it for a log would leave the run showing as "starting" forever.
+        _spawn_detached(argv, runs_root / "rm.log")
         return {"spawned": True}
 
     @app.post("/api/runs/{run_id}/items/{item_id}/kill")
