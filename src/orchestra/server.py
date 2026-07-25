@@ -267,12 +267,22 @@ def create_app(runs_root: Path, db_path: Path | None = None) -> FastAPI:
         leaves, not a permanent one, so it is deliberately never cached.
         """
         checkpoint_db = db.parent / "checkpoints.db"
-        if not checkpoint_db.exists():
+        try:
+            stat = checkpoint_db.stat()
+        except OSError:
             return None
+        # Held open across requests, so the identity that matters is the inode, not the
+        # path: a db deleted and recreated underneath us would otherwise be served from
+        # a connection to the dead file forever.
+        inode = (stat.st_dev, stat.st_ino)
         with _graph_lock:
-            if _graph_cache.get("graph") is None:
+            if _graph_cache.get("inode") != inode:
                 conn = sqlite3.connect(str(checkpoint_db), check_same_thread=False)
+                with contextlib.suppress(Exception):
+                    if old := _graph_cache.get("conn"):
+                        old.close()
                 _graph_cache["conn"] = conn
+                _graph_cache["inode"] = inode
                 _graph_cache["graph"] = build_run_graph(checkpointer=SqliteSaver(conn))
             return _graph_cache["graph"]
 
@@ -484,7 +494,10 @@ def create_app(runs_root: Path, db_path: Path | None = None) -> FastAPI:
             raise HTTPException(
                 status_code=409, detail="run is alive; resetting now would lose work"
             )
-        argv = ["orchestra", "reset", run_id]
+        # --runs-root or the CLI resets worktrees under *its* default root, which is not
+        # necessarily the one this server was pointed at. `launch` passes it for the
+        # same reason; on a destructive command getting it wrong is unrecoverable.
+        argv = ["orchestra", "reset", run_id, "--runs-root", str(runs_root)]
         if request and request.item:
             argv += ["--item", request.item]
         argv += ["--yes"]
@@ -497,7 +510,7 @@ def create_app(runs_root: Path, db_path: Path | None = None) -> FastAPI:
         _safe(runs_root / run_id)
         if _run_alive(run_id):
             raise HTTPException(status_code=409, detail="run is alive; stop it before deleting")
-        argv = ["orchestra", "rm", run_id, "--yes"]
+        argv = ["orchestra", "rm", run_id, "--runs-root", str(runs_root), "--yes"]
         if keep_branch:
             argv += ["--keep-branch"]
         # Deliberately not runs/<id>/launch.log: `rm` deletes that directory, and

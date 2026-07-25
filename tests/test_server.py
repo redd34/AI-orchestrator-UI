@@ -182,10 +182,20 @@ def test_pending_compiles_the_graph_once_across_polls(client, db_path, runs_root
     assert client.get("/api/runs/r-1/pending").json() == {"pending": []}
     assert calls == []
 
-    (db_path.parent / "checkpoints.db").touch()
+    checkpoints = db_path.parent / "checkpoints.db"
+    checkpoints.touch()
     assert client.get("/api/runs/r-1/pending").json() == {"pending": []}
     assert client.get("/api/runs/r-1/pending").json() == {"pending": []}
     assert len(calls) == 1
+
+    # Held open across requests, so a db replaced underneath the server must be noticed:
+    # otherwise every later poll is answered from a connection to the deleted file.
+    checkpoints.unlink()
+    assert client.get("/api/runs/r-1/pending").json() == {"pending": []}
+    assert len(calls) == 1
+    checkpoints.touch()
+    assert client.get("/api/runs/r-1/pending").json() == {"pending": []}
+    assert len(calls) == 2
 
 
 def test_run_detail_is_conditional_on_an_etag(client, db_path, runs_root):
@@ -425,6 +435,8 @@ def test_reset_spawns_the_cli(client, db_path, runs_root, monkeypatch):
     assert argv[:3] == ["orchestra", "reset", "r-1"]
     assert argv[argv.index("--item") : argv.index("--item") + 2] == ["--item", "i-1"]
     assert "--yes" in argv
+    # Without this the CLI resets worktrees under its own default root, not this one.
+    assert argv[argv.index("--runs-root") + 1] == str(runs_root.resolve())
 
 
 def test_reset_without_an_item_covers_the_whole_run(client, db_path, runs_root, monkeypatch):
@@ -435,7 +447,7 @@ def test_reset_without_an_item_covers_the_whole_run(client, db_path, runs_root, 
     _seed(db_path, runs_root)
     assert client.post("/api/runs/r-1/reset").status_code == 200
     (argv,) = spawned
-    assert argv == ["orchestra", "reset", "r-1", "--yes"]
+    assert argv == ["orchestra", "reset", "r-1", "--runs-root", str(runs_root.resolve()), "--yes"]
 
 
 def test_reset_409s_while_the_run_is_alive(client, db_path, runs_root, monkeypatch):
@@ -460,7 +472,7 @@ def test_delete_run_spawns_the_cli(client, db_path, runs_root, monkeypatch):
     _seed(db_path, runs_root)
     assert client.delete("/api/runs/r-1").status_code == 200
     (argv,) = spawned
-    assert argv == ["orchestra", "rm", "r-1", "--yes"]
+    assert argv == ["orchestra", "rm", "r-1", "--runs-root", str(runs_root.resolve()), "--yes"]
 
 
 def test_delete_run_can_keep_the_branch(client, db_path, runs_root, monkeypatch):
