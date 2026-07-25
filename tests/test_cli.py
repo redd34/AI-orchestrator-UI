@@ -387,6 +387,10 @@ def test_pid_alive():
 
     assert pid_alive(os.getpid())
     assert not pid_alive(2**22 + 12345)  # far above any default pid_max
+    # os.kill(0, sig) means "my whole process group" and would report alive; os.kill
+    # with a negative pid means a process group too. Neither is a running agent.
+    assert not pid_alive(0)
+    assert not pid_alive(-1)
 
 
 # ---------------------------------------------------------------------------

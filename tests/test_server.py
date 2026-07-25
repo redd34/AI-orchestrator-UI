@@ -127,6 +127,18 @@ def test_run_detail_survives_a_half_written_meta_file(client, db_path, runs_root
     assert len(detail.json()["items"][0]["invocations"]) == 1
 
 
+def test_invocation_without_a_pid_is_not_running(client, db_path, runs_root):
+    """A meta written before the pid was known must not read as a live agent — and must
+    not offer a kill button that would signal the server's own process group."""
+    _seed(db_path, runs_root)
+    (runs_root / "r-1" / "i-1" / "logs" / "implement.v1.meta.json").write_text(
+        json.dumps({"role": "implement", "iteration": 1, "pid": None, "exit_code": None})
+    )
+    invocations = client.get("/api/runs/r-1").json()["items"][0]["invocations"]
+    assert all(inv["running"] is False for inv in invocations)
+    assert client.post("/api/runs/r-1/items/i-1/kill").status_code == 409
+
+
 def test_unknown_run_404s(client):
     assert client.get("/api/runs/nope").status_code == 404
 

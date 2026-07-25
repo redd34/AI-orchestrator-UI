@@ -79,7 +79,14 @@ def _cfg(run_id: str) -> dict:
 
 
 def pid_alive(pid: int) -> bool:
-    """Signal-0 liveness probe. False for a dead or never-existing pid."""
+    """Signal-0 liveness probe. False for a dead or never-existing pid.
+
+    Non-positive pids are rejected before the syscall: `os.kill(0, …)` targets the
+    *caller's own process group*, so a meta.json missing its pid would otherwise read
+    as "running" forever — and whoever pressed kill would signal the server itself.
+    """
+    if pid <= 0:
+        return False
     try:
         os.kill(pid, 0)
     except (ProcessLookupError, OverflowError, ValueError):
