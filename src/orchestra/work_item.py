@@ -61,19 +61,36 @@ def _item_dir(state: WorkItemState) -> Path:
     return worktree_path(Path(state["runs_root"]), state["run_id"], state["item"]["item_id"]).parent
 
 
-def _consume_control(state: WorkItemState) -> bool:
-    """True if a kill marker was present, removing it.
+def _consume_control(state: WorkItemState, role: str, iteration: int) -> bool:
+    """True if a kill marker aimed at *this* invocation was present, removing it.
 
     Call this only once a call has already failed. Consuming it here is what makes a
     deliberate kill pause the item exactly once, while timeouts and crashes keep costing
     a normal loop iteration; consuming it on a *successful* call would let a marker
     written mid-run evaporate against the wrong stage.
+
+    The role/iteration check is what stops an *orphaned* marker — one whose agent
+    finished before the signal landed — from lying in wait and dressing up some later,
+    unrelated timeout as a deliberate kill. A marker naming a different invocation is
+    stale by definition, so it is removed and ignored.
     """
     marker = _item_dir(state) / "control.json"
-    if marker.exists():
-        marker.unlink()
-        return True
-    return False
+    if not marker.exists():
+        return False
+    try:
+        payload = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        payload = {}
+    marker.unlink(missing_ok=True)
+    if not isinstance(payload, dict):
+        return False
+    # An unscoped marker (hand-written, or from an older server) still counts: only a
+    # marker that names a *different* invocation is rejected.
+    aimed_role = payload.get("role")
+    aimed_iteration = payload.get("iteration")
+    if aimed_role is not None and aimed_role != role:
+        return False
+    return not (aimed_iteration is not None and int(aimed_iteration) != int(iteration))
 
 
 def _max_iterations(state: WorkItemState) -> int:
@@ -147,6 +164,11 @@ def _ctx(
             "investigation": str(d / f"investigation.v{inv_iteration}.md"),
             "diff": str(d / f"diff.v{impl_iteration}.patch"),
             "out": str(d / out_name),
+            # The previous round's report, so a rejected investigator revises instead of
+            # re-reading the whole repository cold. Empty on the first round.
+            "prior_investigation": (
+                str(d / f"investigation.v{inv_iteration - 1}.md") if inv_iteration > 1 else ""
+            ),
         },
         "prior_verdict": _prior_verdict(state),
     }
@@ -306,7 +328,7 @@ def build_work_item_graph(
         )
         _write_report(state, name, result)
         # `not result.ok` first: the marker must survive a stage that succeeded.
-        interrupted = not result.ok and _consume_control(state)
+        interrupted = not result.ok and _consume_control(state, "investigate", it)
         update = {
             "investigation_iteration": it,
             "phase": "investigation",
@@ -332,7 +354,7 @@ def build_work_item_graph(
         (_item_dir(state) / name).write_text(json.dumps(verdict, indent=2), encoding="utf-8")
 
         status = _review_status(state, "investigation", it, verdict, "investigating")
-        interrupted = not result.ok and _consume_control(state)
+        interrupted = not result.ok and _consume_control(state, "investigation_review", it)
 
         update = {
             "last_verdict": verdict,
@@ -358,7 +380,7 @@ def build_work_item_graph(
         wt = Worktree(path=Path(state["worktree_path"]), branch=state["branch"])
         (_item_dir(state) / name).write_text(capture_diff(wt, state["base_ref"]), encoding="utf-8")
 
-        interrupted = not result.ok and _consume_control(state)
+        interrupted = not result.ok and _consume_control(state, "implement", it)
         update = {
             "implementation_iteration": it,
             "phase": "implementation",
@@ -383,7 +405,7 @@ def build_work_item_graph(
         (_item_dir(state) / name).write_text(json.dumps(verdict, indent=2), encoding="utf-8")
 
         status = _review_status(state, "final", it, verdict, "implementing")
-        interrupted = not result.ok and _consume_control(state)
+        interrupted = not result.ok and _consume_control(state, "code_review", it)
 
         update = {
             "last_verdict": verdict,

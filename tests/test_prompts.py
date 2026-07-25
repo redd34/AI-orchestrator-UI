@@ -206,3 +206,48 @@ def test_prompt_files_are_hot_read_on_every_render():
     finally:
         target.write_text(original)
     assert "SENTINEL-HOT-READ" not in render("investigate", "claude", CTX).user
+
+
+def test_rejected_investigator_is_pointed_at_its_previous_report():
+    """Otherwise it re-reads the whole repository cold every round — the single largest
+    token line-item in the system."""
+    from orchestra.prompts.loader import render
+
+    ctx = {
+        "item": {"item_id": "i1", "title": "t", "description": "d", "acceptance": []},
+        "repo": "/repo",
+        "worktree": "/wt",
+        "iteration": 2,
+        "paths": {
+            "investigation": "/runs/r/i/investigation.v2.md",
+            "prior_investigation": "/runs/r/i/investigation.v1.md",
+            "diff": "/runs/r/i/diff.v1.patch",
+            "out": "/runs/r/i/investigation.v2.md",
+        },
+        "prior_verdict": {
+            "blocking": [{"what": "null deref", "where": "a.py:1", "why": "crashes"}],
+            "rationale": "no",
+        },
+    }
+    user = render("investigate", "claude", ctx).user
+    assert "/runs/r/i/investigation.v1.md" in user
+    assert "revise" in user.lower()
+
+
+def test_first_round_investigator_is_not_pointed_at_a_file_that_does_not_exist():
+    from orchestra.prompts.loader import render
+
+    ctx = {
+        "item": {"item_id": "i1", "title": "t", "description": "d", "acceptance": []},
+        "repo": "/repo",
+        "worktree": "/wt",
+        "iteration": 1,
+        "paths": {
+            "investigation": "/runs/r/i/investigation.v1.md",
+            "prior_investigation": "",
+            "diff": "/runs/r/i/diff.v1.patch",
+            "out": "/runs/r/i/investigation.v1.md",
+        },
+        "prior_verdict": None,
+    }
+    assert "investigation.v0" not in render("investigate", "claude", ctx).user

@@ -24,7 +24,9 @@ def test_agent_spec_defaults_to_read_only():
     spec = AgentSpec(vendor="codex")
     assert spec.sandbox == "read-only"
     assert spec.effort == "high"
-    assert spec.timeout_s == 600
+    # None, so BaseRunner falls through to the effort table: an explicit default here
+    # is truthy and made EFFORT_TIMEOUTS unreachable.
+    assert spec.timeout_s is None
 
 
 def test_agent_spec_rejects_unknown_vendor():

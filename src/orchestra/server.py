@@ -365,8 +365,19 @@ def create_app(runs_root: Path, db_path: Path | None = None) -> FastAPI:
         inv = running[-1]
         # Marker BEFORE signal: the node checks it when it observes the failed call,
         # and the order guarantees the kill is classified as deliberate, not a timeout.
+        # Scoped to the invocation being killed: an agent that finishes before the
+        # signal lands leaves this marker behind, and an unscoped one would sit there
+        # waiting to dress up some later, unrelated timeout as a deliberate kill.
         (item_dir / "control.json").write_text(
-            json.dumps({"action": "interrupt"}), encoding="utf-8"
+            json.dumps(
+                {
+                    "action": "interrupt",
+                    "role": inv["role"],
+                    "iteration": inv["iteration"],
+                    "pid": inv["pid"],
+                }
+            ),
+            encoding="utf-8",
         )
         _terminate(int(inv["pid"]))
         return {"killed": inv["pid"], "role": inv["role"], "iteration": inv["iteration"]}

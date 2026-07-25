@@ -42,7 +42,10 @@ class AgentSpec(BaseModel):
     model: str | None = None
     effort: Effort = "high"
     sandbox: Sandbox = "read-only"
-    timeout_s: int = 600
+    # None, not 600: a concrete default here is truthy, so it shadowed the effort
+    # table in BaseRunner.run and every xhigh reviewer silently got 600s instead of
+    # the 1200s its effort asks for — then died mid-review and cost a loop iteration.
+    timeout_s: int | None = None
 
 
 class PromptBundle(BaseModel):

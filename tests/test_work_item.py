@@ -769,3 +769,29 @@ def test_skip_investigation_rerun_does_not_restart_implementation(repo, tmp_path
     values = graph.get_state(cfg).values
     assert values["implementation_iteration"] == 1, "the implementation was replayed"
     assert stub.call_count == 2
+
+
+def test_orphaned_marker_does_not_hijack_a_later_failure(repo, tmp_path):
+    """A kill whose agent finished first leaves a marker behind. It must not turn some
+    later, unrelated timeout into a deliberate-kill pause."""
+    _control_file(tmp_path).write_text(
+        json.dumps({"action": "interrupt", "role": "investigate", "iteration": 1})
+    )
+    # investigate v1 succeeds (the kill lost the race), then code_review times out.
+    graph, _ = _graph([REPORT, APPROVE, REPORT, {"__error__": "timeout after 1200s"}])
+    cfg = {"configurable": {"thread_id": "t-orphan"}}
+    result = graph.invoke(_state(repo, tmp_path, max_iterations=1), cfg)
+    pending = result["__interrupt__"][0].value
+    assert pending["kind"] == "loop_exhausted", "an ordinary timeout was reported as a kill"
+    assert pending["phase"] == "implementation"
+
+
+def test_marker_naming_this_invocation_still_pauses(repo, tmp_path):
+    """The scoping must not break the case it exists for."""
+    _control_file(tmp_path).write_text(
+        json.dumps({"action": "interrupt", "role": "investigate", "iteration": 1})
+    )
+    graph, _ = _graph([KILLED])
+    cfg = {"configurable": {"thread_id": "t-scoped"}}
+    result = graph.invoke(_state(repo, tmp_path), cfg)
+    assert result["__interrupt__"][0].value["kind"] == "killed"

@@ -317,7 +317,11 @@ def test_kill_writes_marker_and_signals(client, db_path, runs_root):
         assert response.status_code == 200
         assert response.json()["killed"] == victim.pid
         marker = json.loads((runs_root / "r-1" / "i-1" / "control.json").read_text())
-        assert marker == {"action": "interrupt"}
+        assert marker["action"] == "interrupt"
+        # Scoped to the invocation: an orphaned marker must not pause a later stage.
+        assert marker["role"] == "investigate"
+        assert marker["iteration"] == 1
+        assert marker["pid"] == victim.pid
         assert victim.wait(timeout=10) != 0  # SIGTERM'd
     finally:
         if victim.poll() is None:
