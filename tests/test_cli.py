@@ -911,3 +911,18 @@ def test_a_broken_config_is_a_bad_parameter_not_a_traceback(
     result = _invoke("run", "--repo", str(repo), "--items", str(items_file))
     assert result.exit_code != 0
     assert "max_iteration" in result.output
+
+
+def test_config_can_supply_the_repo(repo, tmp_path, db, stub, items_file, project_config):
+    """config.py allow-lists defaults.repo; if nothing read it, setting it would be
+    silently inert — the one place the module's loud-on-typo promise would not hold."""
+    project_config.write_text(f'[defaults]\nrepo = "{repo}"\ngates = []\n')
+    stub.responses.extend(ROUND)
+    result = _invoke("run", "--items", str(items_file), "--runs-root", str(tmp_path / "runs"))
+    assert result.exit_code == 0, result.output
+
+
+def test_a_missing_repo_everywhere_is_a_clear_error(tmp_path, db, items_file, project_config):
+    result = _invoke("run", "--items", str(items_file))
+    assert result.exit_code != 0
+    assert "--repo" in result.output

@@ -208,6 +208,24 @@ def test_prompt_files_are_hot_read_on_every_render():
     assert "SENTINEL-HOT-READ" not in render("investigate", "claude", CTX).user
 
 
+def test_a_user_generic_file_beats_a_packaged_vendor_file(tmp_path, monkeypatch):
+    """Directory-first. The other way round, shipping `implement.claude.md` in some later
+    release would silently stop honouring an override that had been working."""
+    from orchestra.prompts.loader import PROMPTS_PATH_ENV, resolve_prompt_file
+
+    mine = tmp_path / "prompts"
+    mine.mkdir()
+    (mine / "implement.md").write_text("# System\n\nmine\n\n# Task\n\nmine\n")
+    monkeypatch.setenv(PROMPTS_PATH_ENV, str(mine))
+
+    packaged_vendor = PROMPTS_DIR / "implement.claude.md"
+    packaged_vendor.write_text("# System\n\npackaged\n\n# Task\n\npackaged\n")
+    try:
+        assert resolve_prompt_file("implement", "claude") == mine / "implement.md"
+    finally:
+        packaged_vendor.unlink()
+
+
 def test_rejected_investigator_is_pointed_at_its_previous_report():
     """Otherwise it re-reads the whole repository cold every round — the single largest
     token line-item in the system."""

@@ -289,7 +289,10 @@ def _render_pass(run_id: str, result: dict) -> None:
 
 @app.command()
 def run(
-    repo: Annotated[Path, typer.Option("--repo", help="Target repository to work in.")],
+    repo: Annotated[
+        Path | None,
+        typer.Option("--repo", help="Target repository to work in (or defaults.repo)."),
+    ] = None,
     goal: Annotated[
         str | None, typer.Option("--goal", help="Goal for the master to decompose.")
     ] = None,
@@ -354,6 +357,10 @@ def run(
     parsed_gates = None if gates is None else _parse_gates(gates)
     parsed_gates = pick(config, "defaults", "gates", parsed_gates, list(DEFAULT_GATES))
     runs_root = pick(config, "defaults", "runs_root", runs_root, None)
+    repo = pick(config, "defaults", "repo", repo, None)
+    if repo is None:
+        raise typer.BadParameter("provide --repo, or set defaults.repo in a config file")
+    repo = Path(repo)
     if not goal and not items:
         raise typer.BadParameter("provide either --goal or --items")
     if goal and items:

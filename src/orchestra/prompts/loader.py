@@ -89,13 +89,16 @@ def resolve_prompt_file(role: str, vendor: str) -> Path:
     """Prefer `<role>.<vendor>.md` when it exists, else `<role>.md`.
 
     The vendor-specific files are a hook, not a default: one is added only when a vendor
-    demonstrably needs different handling. Each candidate is tried across the whole
-    search path before the next: a user's `implement.claude.md` beats the packaged
-    `implement.claude.md`, and both beat any `implement.md`.
+    demonstrably needs different handling.
+
+    Directories are searched in order and *both* names are tried within each before moving
+    on. Directory-first is the point of an override path: the other way round, adding a
+    vendor-specific file to the package in some later release would silently outrank a
+    user's `implement.md` that had been working until then.
     """
     search = prompt_search_path()
-    for name in (f"{role}.{vendor}.md", f"{role}.md"):
-        for directory in search:
+    for directory in search:
+        for name in (f"{role}.{vendor}.md", f"{role}.md"):
             candidate = directory / name
             if candidate.exists():
                 return candidate
