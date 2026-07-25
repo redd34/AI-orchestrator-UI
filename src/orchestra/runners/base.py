@@ -10,7 +10,10 @@ so a bad invocation costs one loop iteration instead of killing the whole run.
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
+import signal
 import subprocess
 import tempfile
 import threading
@@ -32,6 +35,34 @@ EFFORT_TIMEOUTS: dict[str, int] = {
     "xhigh": 1200,
     "max": 1800,
 }
+
+
+# How long to wait for the output-reader threads after the agent process is gone.
+# A descendant holding the pipe open is not this call's problem.
+_DRAIN_GRACE_S = 10
+# How long a killed process tree gets to be reaped before we stop caring.
+_REAP_GRACE_S = 10
+
+
+def _kill_tree(proc: subprocess.Popen) -> int:
+    """SIGKILL the agent's whole process group and reap it.
+
+    Killing `proc` alone leaves the helpers an agent CLI spawns — MCP servers, language
+    servers, node daemons — running and still holding the stdout pipe. The agent is in
+    its own session (`start_new_session`), so its pgid is its pid and the group can
+    never contain the orchestrator.
+    """
+    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+        # The guard matters: if this pid were somehow not a group leader, its group
+        # would be the orchestrator's own, and killpg would take down the run.
+        if os.getpgid(proc.pid) == proc.pid:
+            os.killpg(proc.pid, signal.SIGKILL)
+    with contextlib.suppress(OSError):
+        proc.kill()
+    try:
+        return proc.wait(timeout=_REAP_GRACE_S)
+    except subprocess.TimeoutExpired:  # unreapable; report it rather than block
+        return -1
 
 
 class RunnerError(RuntimeError):
@@ -160,6 +191,11 @@ class BaseRunner(ABC):
                     # positional, and blocks forever if stdin is neither a TTY nor
                     # closed. Symptom is zero bytes of output and zero CPU.
                     stdin=subprocess.DEVNULL,
+                    # Its own session, so the agent's pgid is its pid. That is what
+                    # makes signalling the *group* safe — it can never reach the
+                    # orchestrator — and killing the group is the only way to stop the
+                    # helpers agent CLIs spawn (MCP servers, language servers).
+                    start_new_session=True,
                 )
             except FileNotFoundError as exc:
                 return RunnerResult(
@@ -191,36 +227,43 @@ class BaseRunner(ABC):
             if meta_path is not None:
                 meta_path.write_text(json.dumps(meta_out, indent=2), encoding="utf-8")
 
-            timed_out = threading.Event()
-
-            def _kill() -> None:
-                timed_out.set()
-                proc.kill()
-
-            watchdog = threading.Timer(timeout, _kill)
-            watchdog.start()
-
-            stderr_lines: list[str] = []
-            drain = threading.Thread(target=lambda: stderr_lines.extend(proc.stderr), daemon=True)
-            drain.start()
-
             chunks: list[str] = []
+            stderr_lines: list[str] = []
             # buffering=1 = line-buffered: a tail must see output within a second
             # of the agent producing it.
             log_file = log_path.open("w", buffering=1, encoding="utf-8") if log_path else None
-            try:
-                assert proc.stdout is not None
-                for line in proc.stdout:
+
+            def _pump_stdout() -> None:
+                for line in proc.stdout:  # type: ignore[union-attr]
                     chunks.append(line)
                     if log_file:
                         log_file.write(line)
+
+            reader = threading.Thread(target=_pump_stdout, daemon=True)
+            reader.start()
+            drain = threading.Thread(target=lambda: stderr_lines.extend(proc.stderr), daemon=True)
+            drain.start()
+
+            # Wait on the *process*, never on the pipe. A helper the agent spawned
+            # inherits stdout and holds it open long after the agent itself is gone, so
+            # reading to EOF is unbounded — that is what made both the timeout and the
+            # UI's kill button unenforceable.
+            timed_out = False
+            try:
+                exit_code = proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                exit_code = _kill_tree(proc)
+            except BaseException:  # Ctrl-C must not leave an agent tree running
+                _kill_tree(proc)
+                raise
             finally:
-                proc.stdout.close()
-                exit_code = proc.wait()
-                watchdog.cancel()
-                drain.join(timeout=5)
+                # Bounded joins: whatever the descendants are doing with the pipe is no
+                # longer this call's problem. Losing a trailing line beats hanging.
+                reader.join(timeout=_DRAIN_GRACE_S)
+                drain.join(timeout=_DRAIN_GRACE_S)
                 if log_file:
-                    for line in stderr_lines:
+                    for line in list(stderr_lines):
                         log_file.write(f"[stderr] {line}")
                     log_file.close()
 
@@ -233,7 +276,7 @@ class BaseRunner(ABC):
         stdout = "".join(chunks)
         stderr = "".join(stderr_lines)
 
-        if timed_out.is_set():
+        if timed_out:
             return RunnerResult(
                 ok=False,
                 raw_stdout=stdout,

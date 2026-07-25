@@ -61,6 +61,27 @@ def _spawn_detached(argv: list[str], log_to: Path) -> int:
     return proc.pid
 
 
+def _terminate(pid: int) -> None:
+    """SIGTERM an agent — its whole tree when that is provably safe.
+
+    Runners spawn agents with `start_new_session`, so an agent is its own group leader
+    and its group is exactly its own tree: signalling the group is what stops the
+    helpers it spawned (MCP servers, language servers), which otherwise keep its stdout
+    open and leave the runner unable to finish the call.
+
+    The `pgid == pid` guard is not a formality. If the pid is *not* a group leader its
+    group is whatever group its parent was in — for anything this server did not spawn
+    that is the server's own group, and `killpg` would take down the UI and every run
+    with it.
+    """
+    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+        if os.getpgid(pid) == pid:
+            os.killpg(pid, signal.SIGTERM)
+            return
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.kill(pid, signal.SIGTERM)
+
+
 class LaunchRequest(BaseModel):
     repo: str
     goal: str | None = None
@@ -347,9 +368,7 @@ def create_app(runs_root: Path, db_path: Path | None = None) -> FastAPI:
         (item_dir / "control.json").write_text(
             json.dumps({"action": "interrupt"}), encoding="utf-8"
         )
-        # It may have just exited on its own; the marker still pauses the item.
-        with contextlib.suppress(ProcessLookupError, PermissionError):
-            os.kill(int(inv["pid"]), signal.SIGTERM)
+        _terminate(int(inv["pid"]))
         return {"killed": inv["pid"], "role": inv["role"], "iteration": inv["iteration"]}
 
     # ---- the page ------------------------------------------------------

@@ -302,7 +302,11 @@ def test_kill_writes_marker_and_signals(client, db_path, runs_root):
     import sys
 
     _seed(db_path, runs_root)
-    victim = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    # start_new_session mirrors how runners actually spawn agents, which is what makes
+    # signalling the whole group safe.
+    victim = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True
+    )
     try:
         logs = runs_root / "r-1" / "i-1" / "logs"
         meta = json.loads((logs / "investigate.v1.meta.json").read_text())
@@ -315,6 +319,34 @@ def test_kill_writes_marker_and_signals(client, db_path, runs_root):
         marker = json.loads((runs_root / "r-1" / "i-1" / "control.json").read_text())
         assert marker == {"action": "interrupt"}
         assert victim.wait(timeout=10) != 0  # SIGTERM'd
+    finally:
+        if victim.poll() is None:
+            victim.kill()
+
+
+def test_kill_never_signals_a_group_it_does_not_own(client, db_path, runs_root):
+    """A pid that is not a group leader shares its parent's group — here, the test
+    runner's. Signalling that group would kill the server and every run with it, so the
+    kill must degrade to the single process.
+    """
+    import os
+    import subprocess
+    import sys
+
+    _seed(db_path, runs_root)
+    # No start_new_session: this process sits in *our* process group.
+    victim = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    assert os.getpgid(victim.pid) != victim.pid, "victim must not be a group leader"
+    try:
+        logs = runs_root / "r-1" / "i-1" / "logs"
+        meta = json.loads((logs / "investigate.v1.meta.json").read_text())
+        meta["pid"] = victim.pid
+        (logs / "investigate.v1.meta.json").write_text(json.dumps(meta))
+
+        assert client.post("/api/runs/r-1/items/i-1/kill").status_code == 200
+        assert victim.wait(timeout=10) != 0  # the victim itself died…
+        # …and we are still here, which is the whole assertion: killpg on a shared
+        # group would have SIGTERM'd this test process too.
     finally:
         if victim.poll() is None:
             victim.kill()

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import signal
 import sys
 import threading
 import time
@@ -153,3 +155,83 @@ def test_timeout_still_returns_ok_false(tmp_path):
     result = ScriptRunner(script).run(spec, _bundle(), tmp_path, expect_json=False)
     assert not result.ok
     assert "timeout" in (result.error or "")
+
+
+# ---------------------------------------------------------------------------
+# process-tree control: a timeout and a kill must both actually end the call
+# ---------------------------------------------------------------------------
+
+# An agent CLI that leaves a helper holding stdout — an MCP server, a language
+# server, a node daemon. Reading the pipe to EOF never returns while it lives.
+SPAWNS_HELPER = """\
+import subprocess, sys, time
+subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+print("working", flush=True)
+time.sleep(120)
+"""
+
+
+def _helper_script(tmp_path) -> Path:
+    script = tmp_path / "with_helper.py"
+    script.write_text(SPAWNS_HELPER)
+    return script
+
+
+def test_timeout_ends_the_call_even_when_a_helper_holds_stdout(tmp_path):
+    """The watchdog must not depend on the stdout pipe reaching EOF."""
+    runner = ScriptRunner(_helper_script(tmp_path))
+    started = time.monotonic()
+    result = runner.run(
+        AgentSpec(vendor="stub", timeout_s=2), _bundle(), tmp_path, expect_json=False
+    )
+    elapsed = time.monotonic() - started
+    assert not result.ok
+    assert "timeout" in (result.error or "")
+    assert elapsed < 30, f"run() took {elapsed:.1f}s for a 2s timeout — it hung on the pipe"
+
+
+def test_killing_the_agent_ends_the_call_even_when_a_helper_holds_stdout(tmp_path):
+    """What the UI's kill button does: SIGTERM the pid in meta.json. The call must
+    return promptly so the node can observe the failure and pause the item."""
+    prefix = tmp_path / "logs" / "implement.v1"
+    runner = ScriptRunner(_helper_script(tmp_path))
+    outcome: dict = {}
+
+    def _run():
+        started = time.monotonic()
+        outcome["result"] = runner.run(
+            AgentSpec(vendor="stub", timeout_s=300),
+            _bundle(),
+            tmp_path,
+            expect_json=False,
+            log_prefix=prefix,
+        )
+        outcome["elapsed"] = time.monotonic() - started
+
+    thread = threading.Thread(target=_run)
+    thread.start()
+    meta_path = Path(str(prefix) + ".meta.json")
+    pid = None
+    for _ in range(100):
+        if meta_path.exists():
+            pid = json.loads(meta_path.read_text()).get("pid")
+            if pid:
+                break
+        time.sleep(0.1)
+    assert pid, "no pid was published for the UI to kill"
+    time.sleep(0.5)  # let the agent actually start its helper
+    os.killpg(os.getpgid(pid), signal.SIGTERM)
+
+    thread.join(timeout=40)
+    assert not thread.is_alive(), "run() never returned after the agent was killed"
+    assert not outcome["result"].ok
+    assert outcome["elapsed"] < 30, f"took {outcome['elapsed']:.1f}s to notice the kill"
+
+
+def test_the_agent_gets_its_own_process_group(tmp_path):
+    """Killing by process group is only safe because the agent is its own session —
+    otherwise the signal would reach the orchestrator that spawned it."""
+    script = tmp_path / "show_pgid.py"
+    script.write_text("import os; print(os.getpgid(0) == os.getpid())\n")
+    result = ScriptRunner(script).run(_spec(), _bundle(), tmp_path, expect_json=False)
+    assert result.raw_stdout.strip() == "True"
