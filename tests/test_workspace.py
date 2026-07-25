@@ -376,3 +376,37 @@ def test_purge_item_reports_rather_than_raises_when_the_repo_is_gone(
     ensure_worktree(repo, "r1", "item-1", "main", runs_root)
     did = purge_item(runs_root, "r1", "item-1", tmp_path / "vanished-repo")
     assert did, "cleanup over partial state must report, not explode"
+
+
+def test_commit_worktree_commits_everything_and_is_idempotent(repo, tmp_path):
+    """No prompt asks an agent to commit, so without this the branch tip stays at
+    base_ref and deleting the worktree destroys the entire change."""
+    from orchestra.workspace import commit_worktree, ensure_worktree
+
+    wt = ensure_worktree(repo, "r-c", "i-c", "main", tmp_path / "runs")
+    before = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=wt.path, capture_output=True, text=True
+    ).stdout.strip()
+
+    (wt.path / "added.py").write_text("x = 1\n")
+    (wt.path / "a.txt").write_text("changed\n")
+    assert commit_worktree(wt, "i-c: do the thing") is True
+
+    after = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=wt.path, capture_output=True, text=True
+    ).stdout.strip()
+    assert after != before, "the branch tip did not move"
+    assert not subprocess.run(
+        ["git", "status", "--porcelain"], cwd=wt.path, capture_output=True, text=True
+    ).stdout.strip(), "the worktree is still dirty after committing"
+    # The whole point: the work survives losing the worktree.
+    names = subprocess.run(
+        ["git", "show", "--name-only", "--format=", "HEAD"],
+        cwd=wt.path,
+        capture_output=True,
+        text=True,
+    ).stdout.split()
+    assert "added.py" in names and "a.txt" in names
+
+    # finalize re-runs on replay, so a second call must be a no-op rather than an error.
+    assert commit_worktree(wt, "i-c: do the thing") is False

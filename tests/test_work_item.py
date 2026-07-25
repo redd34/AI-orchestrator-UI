@@ -795,3 +795,44 @@ def test_marker_naming_this_invocation_still_pauses(repo, tmp_path):
     cfg = {"configurable": {"thread_id": "t-scoped"}}
     result = graph.invoke(_state(repo, tmp_path), cfg)
     assert result["__interrupt__"][0].value["kind"] == "killed"
+
+
+def test_finalize_commits_the_work_onto_the_branch(repo, tmp_path):
+    """Otherwise the branch tip is still base_ref, `git merge` is a no-op, and
+    `orchestra rm` destroys the change while claiming the branch preserves it."""
+
+    class WritesCode(BaseRunner):
+        """Unlike StubRunner, this one edits the worktree — as a real agent does."""
+
+        vendor = "stub"
+
+        def __init__(self, responses):
+            self.responses = list(responses)
+
+        def build_argv(self, spec, bundle, cwd, tmpdir):
+            raise RunnerError("no processes here")
+
+        def run(self, spec, bundle, cwd, *, expect_json=True, log_prefix=None, meta=None):
+            (Path(cwd) / "feature.py").write_text("def feature():\n    return 1\n")
+            payload = self.responses.pop(0)
+            return RunnerResult(ok=True, raw_stdout=json.dumps(payload), parsed=payload)
+
+    runner = WritesCode([REPORT, APPROVE, REPORT, APPROVE])
+    graph = build_work_item_graph(checkpointer=InMemorySaver(), runner_factory=lambda spec: runner)
+    cfg = {"configurable": {"thread_id": "t-commit"}}
+    graph.invoke(_state(repo, tmp_path), cfg)
+    values = graph.get_state(cfg).values
+    assert values["status"] == "done"
+
+    wt = Path(values["worktree_path"])
+    assert not subprocess.run(
+        ["git", "status", "--porcelain"], cwd=wt, capture_output=True, text=True
+    ).stdout.strip(), "finalize left the agent's work uncommitted"
+    subject = subprocess.run(
+        ["git", "log", "-1", "--format=%s"], cwd=wt, capture_output=True, text=True
+    ).stdout.strip()
+    assert "i1" in subject
+    names = subprocess.run(
+        ["git", "show", "--name-only", "--format=", "HEAD"], cwd=wt, capture_output=True, text=True
+    ).stdout.split()
+    assert "feature.py" in names, "the change is not on the branch"

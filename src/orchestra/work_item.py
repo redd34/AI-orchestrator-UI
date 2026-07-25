@@ -16,6 +16,7 @@ of them is a rule from the design spec §7 rather than a preference:
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal
@@ -39,7 +40,15 @@ from orchestra.schemas import (
     WorkItemState,
 )
 from orchestra.store import Store
-from orchestra.workspace import Worktree, capture_diff, ensure_worktree, worktree_path
+from orchestra.workspace import (
+    Worktree,
+    capture_diff,
+    commit_worktree,
+    ensure_worktree,
+    worktree_path,
+)
+
+log = logging.getLogger(__name__)
 
 RUNNERS: dict[str, type[BaseRunner]] = {
     "claude": ClaudeRunner,
@@ -586,6 +595,25 @@ def build_work_item_graph(
         return Command(goto="finalize")
 
     def finalize(state: WorkItemState, config: RunnableConfig) -> dict:
+        """Commit the accepted work, then mark the item done.
+
+        Committing here rather than asking the agent to do it keeps the orchestrator the
+        only writer of history, the same way it already owns branches and artifact paths.
+        Until this existed the branch tip stayed at `base_ref` and the whole change lived
+        as uncommitted worktree state, so `git merge` did nothing and deleting the
+        worktree destroyed the work.
+
+        A failure to commit must not fail the item: the change is still on disk and the
+        diff artifact still records it, which is strictly better than a `failed` row.
+        """
+        item = state["item"]
+        if state.get("worktree_path") and state.get("branch"):
+            wt = Worktree(path=Path(state["worktree_path"]), branch=state["branch"])
+            message = f"{item['item_id']}: {item.get('title') or 'orchestra work item'}"
+            try:
+                commit_worktree(wt, message)
+            except (RuntimeError, OSError) as exc:
+                log.warning("could not commit %s: %s", item["item_id"], exc)
         return _persist(state, config, {"status": "done", "phase": "done"})
 
     # ---- routers -------------------------------------------------------

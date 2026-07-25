@@ -88,8 +88,30 @@ def capture_diff(wt: Worktree, base_ref: str) -> str:
     return _git(wt.path, "diff", "--cached", base_ref)
 
 
+def commit_worktree(wt: Worktree, message: str) -> bool:
+    """Commit everything in the worktree. True if a commit was made.
+
+    Without this the branch is a lie. No prompt asks an agent to commit, so the branch tip
+    stays at `base_ref` and the entire change lives as uncommitted worktree state: `git
+    merge` is a no-op, and `remove_worktree`'s promise that the branch keeps the work
+    recoverable is false in the normal case — which matters a great deal now that
+    `orchestra rm` deletes worktrees for a living.
+
+    Idempotent: a second call on a clean tree commits nothing and returns False, which is
+    what makes it safe in `finalize`, a node that re-runs on every replay.
+    """
+    _git(wt.path, "add", "-A")
+    if not _git(wt.path, "status", "--porcelain").strip():
+        return False
+    _git(wt.path, "commit", "-m", message, "--no-verify")
+    return True
+
+
 def remove_worktree(wt: Worktree, repo: Path) -> None:
-    """Drop the worktree directory, keeping the branch so the work is still recoverable."""
+    """Drop the worktree directory, keeping the branch so the work is still recoverable.
+
+    "Recoverable" is only true for work that was committed — see `commit_worktree`.
+    """
     repo = Path(repo).resolve()
     if wt.path.exists():
         _git(repo, "worktree", "remove", "--force", str(wt.path))
