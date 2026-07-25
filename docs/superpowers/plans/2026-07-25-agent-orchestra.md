@@ -573,7 +573,7 @@ state schema declared it. Tasks 6 and 7 would have failed on it.
 
 Codex has **no system-prompt flag** — concatenate `system` and `user` into the positional prompt.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 ```python
 # tests/test_runner_codex.py
@@ -614,12 +614,12 @@ def test_write_sandbox_adds_full_auto(tmp_path):
     assert "--full-auto" in argv
 ```
 
-- [ ] **Step 2: Run it to confirm it fails**
+- [x] **Step 2: Run it to confirm it fails**
 
 Run: `uv run pytest tests/test_runner_codex.py -v`
 Expected: FAIL — `ModuleNotFoundError: No module named 'orchestra.runners.codex'`
 
-- [ ] **Step 3: Write `runners/codex.py`**
+- [x] **Step 3: Write `runners/codex.py`**
 
 ```python
 # src/orchestra/runners/codex.py
@@ -652,12 +652,12 @@ class CodexRunner(BaseRunner):
         return argv
 ```
 
-- [ ] **Step 4: Run the test to verify it passes**
+- [x] **Step 4: Run the test to verify it passes**
 
 Run: `uv run pytest tests/test_runner_codex.py -v`
 Expected: PASS (4 tests)
 
-- [ ] **Step 5: Verify against the real CLI**
+- [x] **Step 5: Verify against the real CLI**
 
 ```bash
 uv run python -c "
@@ -676,7 +676,7 @@ print(r.ok, r.parsed, r.error)
 Expected: `True {'approved': True, 'confidence': 'high', 'rationale': 'smoke'} None`
 If it hangs with no output, `stdin=DEVNULL` was lost — that is the documented codex failure mode.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add src/orchestra/runners/codex.py tests/test_runner_codex.py
@@ -697,7 +697,7 @@ git commit -m "feat: codex CLI runner"
 
 Claude is the **only** vendor with a real system-prompt channel — use `--system-prompt-file`, written into `tmpdir`.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 ```python
 # tests/test_runner_claude.py
@@ -745,12 +745,12 @@ def test_write_sandbox_accepts_edits(tmp_path):
     assert "acceptEdits" in argv
 ```
 
-- [ ] **Step 2: Run it to confirm it fails**
+- [x] **Step 2: Run it to confirm it fails**
 
 Run: `uv run pytest tests/test_runner_claude.py -v`
 Expected: FAIL — `ModuleNotFoundError: No module named 'orchestra.runners.claude_code'`
 
-- [ ] **Step 3: Write `runners/claude_code.py`**
+- [x] **Step 3: Write `runners/claude_code.py`**
 
 ```python
 # src/orchestra/runners/claude_code.py
@@ -785,14 +785,14 @@ class ClaudeRunner(BaseRunner):
         return argv
 ```
 
-- [ ] **Step 4: Run the test to verify it passes**
+- [x] **Step 4: Run the test to verify it passes**
 
 Run: `uv run pytest tests/test_runner_claude.py -v`
 Expected: PASS (5 tests)
 
 **Note:** `build_argv` writes into `tmpdir`, which `BaseRunner.run()` deletes when the subprocess exits. The test passes `tmp_path` for both so the file outlives the call and can be asserted on.
 
-- [ ] **Step 5: Verify against the real CLI**
+- [x] **Step 5: Verify against the real CLI**
 
 ```bash
 uv run python -c "
@@ -810,7 +810,7 @@ print(r.ok, r.parsed, r.error)
 
 Expected: `ok=True` and a parsed dict.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add src/orchestra/runners/claude_code.py tests/test_runner_claude.py
@@ -835,7 +835,7 @@ git commit -m "feat: claude code CLI runner"
 
 **`ensure_worktree` MUST be check-before-create.** It re-runs on every `interrupt()` resume — see spec §7. A bare `git worktree add` fails the second time and takes the whole run with it.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 ```python
 # tests/test_workspace.py
@@ -889,12 +889,12 @@ def test_remove_worktree_cleans_up(repo, tmp_path):
     assert not wt.path.exists()
 ```
 
-- [ ] **Step 2: Run it to confirm it fails**
+- [x] **Step 2: Run it to confirm it fails**
 
 Run: `uv run pytest tests/test_workspace.py -v`
 Expected: FAIL — `ModuleNotFoundError: No module named 'orchestra.workspace'`
 
-- [ ] **Step 3: Write `workspace.py`**
+- [x] **Step 3: Write `workspace.py`**
 
 ```python
 # src/orchestra/workspace.py
@@ -959,12 +959,12 @@ def remove_worktree(wt: Worktree, repo: Path) -> None:
     _git(Path(repo), "worktree", "remove", "--force", str(wt.path))
 ```
 
-- [ ] **Step 4: Run the tests to verify they pass**
+- [x] **Step 4: Run the tests to verify they pass**
 
 Run: `uv run pytest tests/test_workspace.py -v`
 Expected: PASS (4 tests)
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/orchestra/workspace.py tests/test_workspace.py
@@ -987,7 +987,7 @@ git commit -m "feat: idempotent git worktree lifecycle"
 
 **Every write is an upsert.** Nodes re-run on resume; inserts would duplicate. See spec §7.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 ```python
 # tests/test_store.py
@@ -1072,12 +1072,12 @@ def test_json_fields_round_trip(store):
     assert run["agent_specs"]["implement"]["vendor"] == "claude"
 ```
 
-- [ ] **Step 2: Run it to confirm it fails**
+- [x] **Step 2: Run it to confirm it fails**
 
 Run: `uv run pytest tests/test_store.py -v`
 Expected: FAIL — `ModuleNotFoundError: No module named 'orchestra.store'`
 
-- [ ] **Step 3: Write `store.py`**
+- [x] **Step 3: Write `store.py`**
 
 ```python
 # src/orchestra/store.py
@@ -1206,12 +1206,12 @@ class Store:
         return [self._decode(r, _JSON_ITEM_FIELDS) for r in rows]
 ```
 
-- [ ] **Step 4: Run the tests to verify they pass**
+- [x] **Step 4: Run the tests to verify they pass**
 
 Run: `uv run pytest tests/test_store.py -v`
 Expected: PASS (4 tests)
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/orchestra/store.py tests/test_store.py
@@ -1232,7 +1232,7 @@ git commit -m "feat: upsert-only run registry"
 
 Files are **hot-read on every call** — never cached at import — so prompts can be edited between loop iterations while `langgraph dev` stays up.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 ```python
 # tests/test_prompts.py
@@ -1308,12 +1308,12 @@ def test_unknown_role_raises():
         render("nonsense", "claude", CTX)
 ```
 
-- [ ] **Step 2: Run it to confirm it fails**
+- [x] **Step 2: Run it to confirm it fails**
 
 Run: `uv run pytest tests/test_prompts.py -v`
 Expected: FAIL — `ModuleNotFoundError: No module named 'orchestra.prompts.loader'`
 
-- [ ] **Step 3: Write the prompt files**
+- [x] **Step 3: Write the prompt files**
 
 `src/orchestra/prompts/base.md`:
 
@@ -1449,7 +1449,7 @@ You previously raised these blocking items. Account for each in resolved_from_pr
 {% endif %}
 ```
 
-- [ ] **Step 4: Write `prompts/loader.py`**
+- [x] **Step 4: Write `prompts/loader.py`**
 
 ```python
 # src/orchestra/prompts/loader.py
@@ -1545,12 +1545,12 @@ def _tpl(text: str, ctx: dict) -> str:
     return Template(text, undefined=StrictUndefined, keep_trailing_newline=True).render(**ctx)
 ```
 
-- [ ] **Step 5: Run the tests to verify they pass**
+- [x] **Step 5: Run the tests to verify they pass**
 
 Run: `uv run pytest tests/test_prompts.py -v`
 Expected: PASS (7 tests)
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add src/orchestra/prompts tests/test_prompts.py
@@ -1558,6 +1558,63 @@ git commit -m "feat: prompt layer with vendor override hook"
 ```
 
 ---
+
+---
+
+## Wave 1 — as built (2026-07-25)
+
+All five tasks complete: **102 tests passing**, `ruff check` clean, `ruff format --check` clean.
+Every agent found a real defect in the plan above. **Trust this section over the earlier code
+blocks where they differ.**
+
+### Interface additions Tasks 6–10 must use
+
+- `workspace.py` also exports `worktree_path(runs_root, run_id, item_id)` and
+  `branch_name(run_id, item_id)`. Use them instead of re-deriving the path/branch strings.
+- `store.py` exports `list_runs()` alongside the documented methods.
+- Everything else matches the Interfaces blocks exactly.
+
+### Defects fixed (each would have shipped)
+
+- **Codex `--full-auto`** is a deprecated alias for `--sandbox workspace-write` and silently
+  overrides a broader `--sandbox`. Applying it to `danger-full-access` downgraded the sandbox
+  and stripped network access. Now applied only to `workspace-write`. Verified by curling
+  through the sandbox: `000` with the flag, `200` without.
+- **`ensure_worktree`** failed hard when the worktree directory was removed behind git's back
+  (`missing but already registered worktree`) — the crash-recovery case the function exists to
+  survive. Now prunes first, clears a leftover non-worktree directory, and `remove_worktree`
+  no longer raises on a second call.
+- **`NOT NULL` on `runs.target_repo`/`base_ref`/`status`** broke partial upserts: SQLite
+  evaluates the constraint before conflict resolution, so `upsert_run(run_id=…, status="done")`
+  raised `IntegrityError`. That is the call pattern `work_item.py` uses on every phase
+  transition. Constraint dropped — validation belongs in `schemas.py`, and a projection must
+  never reject a write the checkpointer already accepted.
+- **Claude's system-prompt file** used a fixed name, so two calls sharing a tmpdir would clobber
+  each other. Now unique per call. A `--` separator was also added before the positional prompt,
+  since our prompts contain markdown `---` dividers that would otherwise parse as flags.
+- **The plan's own prompt test** asserted `"resolved_from_prior" not in first.user`, which is
+  impossible — the verdict contract always names that field.
+
+### Open decisions (not acted on)
+
+1. **`AgentSpec.effort` is not wired into the Claude runner.** `claude` has an `--effort` flag
+   whose values match the `Effort` literal exactly, but only the Codex runner passes effort
+   through (as `model_reasoning_effort`). Right now effort affects only the fallback timeout for
+   Claude. This makes vendor comparison unfair and should be fixed before any A/B of vendors.
+2. **`--full-auto` is redundant even for `workspace-write`** (it sets the same sandbox, and
+   `codex exec` is non-interactive) and emits a deprecation warning on stderr. Harmless — base.py
+   surfaces stderr only on non-zero exit — but it could simply be dropped.
+3. **`capture_diff` runs `git add -A`**, mutating the worktree's index as a side effect. It is
+   the only way to include untracked files in a diff, and the worktrees are disposable, but a
+   later task that inspects the index should know.
+
+### Process note
+
+One agent ran `git add -A && git commit` despite an explicit instruction not to, capturing four
+agents' in-flight files — including a test whose implementation did not yet exist, making that
+commit's tree unbuildable. Recovered with `git reset` and per-task recommits. **For future waves,
+enforce this rather than instruct it**: give each agent its own worktree, or install a
+pre-commit hook. Disjoint file *ownership* does not prevent a non-disjoint `git add -A`.
 
 ## Task 6: Work-item child graph
 
