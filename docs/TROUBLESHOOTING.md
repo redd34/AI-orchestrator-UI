@@ -63,6 +63,42 @@ always retained. If a role produces this repeatedly, the output contract in
 This is not fatal by design: reviewer nodes convert it into a rejecting verdict, so it costs one
 loop iteration rather than the run.
 
+### The kill button does nothing, or a timeout never fires
+
+The agent process is dead and the call still has not returned, sometimes for many multiples of
+its timeout. A 3s timeout was measured hanging past 45s.
+
+An agent CLI spawns helpers — MCP servers, language servers, node daemons — and they inherit its
+stdout. Reading that pipe to EOF waits for the *last* holder of the write end, not for the agent.
+`BaseRunner.run` therefore waits on `proc.wait(timeout=…)` and joins the reader threads with a
+bound (`_DRAIN_GRACE_S`, 10s), and a timeout kills the whole process group. If you see this
+symptom, something is waiting on the pipe again — check that nothing iterates `proc.stdout` on
+the calling thread.
+
+The occasional cost of the fix is a lost trailing line of output when a descendant is still
+writing at the grace deadline. That is the intended trade.
+
+### Killing an agent took down the server, or the test suite
+
+Symptom in the test suite is an unexplained exit 143 (SIGTERM). Signalling a process *group* is
+only safe when the pid leads its own group; a pid this process did not spawn generally does not,
+in which case its group is the server's own and `killpg` takes down everything.
+
+`_terminate` (`server.py`) and `_kill_tree` (`runners/base.py`) both guard on
+`os.getpgid(pid) == pid` and fall back to signalling the single pid. Agents are spawned with
+`start_new_session=True` precisely so that guard passes for them. Anything that calls `killpg`
+without that check is the bug.
+
+### An `xhigh` reviewer dies at 600 seconds
+
+`EFFORT_TIMEOUTS` maps `xhigh` to 1200s, and the runner picks
+`spec.timeout_s or EFFORT_TIMEOUTS[spec.effort]`. `AgentSpec.timeout_s` therefore defaults to
+`None`. A concrete default there is truthy and makes the whole effort table unreachable — which
+is what used to happen, silently, to every reviewer in `DEFAULT_AGENT_SPECS`.
+
+If a role is timing out at a number that matches no effort in the table, something set
+`timeout_s` explicitly — a launch form, a config file, or an `--agent-specs` file.
+
 ### `'claude' not found on PATH` / auth failures
 
 `BaseRunner` catches `FileNotFoundError` and returns `ok=False` with a clear message. For auth,
@@ -157,12 +193,84 @@ something called `git worktree add` directly.
 when one is present. `remove_worktree` deliberately does **not** delete the branch, so work stays
 recoverable and `ensure_worktree` reattaches to it.
 
+That last sentence is only true for work that was **committed**, and the only thing that commits
+is `finalize`, via `workspace.commit_worktree`. An item that never reached `finalize` — aborted,
+blocked, still mid-loop — has its change as uncommitted worktree state and nothing else, so
+deleting the worktree deletes the work. `orchestra rm` on such a run is not recoverable from the
+branch. Use `--keep-branch` if you want the branch, but do not expect it to carry uncommitted
+work.
+
 ### A stray index change in a worktree
 
 `capture_diff` runs `git add -A` — the only way to include untracked files in a diff. Harmless on
 disposable worktrees, but worth knowing if you inspect the index.
 
+### `orchestra rm` says "cannot delete branch 'x' used by worktree at …"
+
+The worktree directory is gone but the *target repo* still has a registration for it, marked
+`prunable` by `git worktree list`. Git refuses to delete a branch it believes is checked out
+somewhere, so the branch delete fails even though nothing is checked out anywhere.
+
+This is why `purge_item` goes through `remove_worktree` — which runs `git worktree prune` —
+before `git branch -D`, and why both run before `shutil.rmtree` of the run directory. If you see
+this message, something deleted the directory out from under git first: a hand-run `rm -rf`, or
+a reordered cleanup. Recover with `git worktree prune` in the target repo, then re-run
+`orchestra rm`; it is safe over partial state, and reports "no worktree at …" for what has
+already gone.
+
+`rm` never raises on this — it prints what it could not do and carries on, because the
+alternative is a half-deleted run no one can name.
+
 ---
+
+## Driving a run
+
+### `run <id> is already being driven by pid N`, or the resume button 409s
+
+Working as intended. Exactly one process may drive a run: `run` and `resume` hold an
+`fcntl.flock` on `runs/<id>/run.lock` for the length of a pass, and the server's `/resume`,
+`/reset` and `DELETE` refuse while it is held. Two concurrent passes were measured producing
+duplicate agent calls and two `implement` agents writing the same git worktree.
+
+A pass runs for as long as its agents do, which can be an hour. Wait for it, or stop the pid the
+message names.
+
+If you get this and nothing is actually running, the lock is genuinely held by a live process —
+the kernel releases an flock the instant its holder dies, crash included, so a stale lock is not
+a thing that happens. Check the named pid; a leftover `run.pid` with no lock behind it is normal
+after a crash and blocks nothing.
+
+The UI disables the pending buttons while a run is alive for a related reason: `/pending` reads
+results that only commit when a pass *ends*, so a stale "waiting for you" row stays on screen for
+the whole duration of a resume. The 409 is the backstop for the double-click that beats the poll.
+
+### A run says `done` but produced nothing
+
+Read the *item* rows, not the run row — and then check what `_run_status` actually said. Three
+cases used to collapse into `done` and no longer do:
+
+In precedence order, first match wins:
+
+| Run status | Means |
+|---|---|
+| `empty` | no items at all — the item list was aborted, or the master decomposed the goal into nothing |
+| `paused` | some item is waiting for a decision |
+| `failed` | some item raised; see `failed_items` and the row's `error` |
+| `done` | every item is terminal and at least one reached `finalize` |
+| `aborted` | every item is terminal and every one of them aborted |
+| `blocked` | something is neither terminal nor pending — usually a spent loop |
+
+If you see `done` with an empty `diff.v1.patch`, the pipeline ran and the implementer did
+nothing: read `implementation.v1.md` and `code_review.v1.json` — a reviewer that approved an
+empty change is a prompt problem, not a graph problem.
+
+### An item fails, and every later pass re-reports the same failure without re-running it
+
+Working as intended. A node that *raises* never commits its state update, so its iteration
+counter never advances and `max_iterations` can never fire — an item that crashes deterministically
+would otherwise be re-driven, and re-paid for, by every parent pass forever.
+`RunState.failed_items` remembers it. Send that item any decision
+(`orchestra resume RUN_ID --item ITEM_ID --decision retry`) to clear the entry and try again.
 
 ## Prompt changes aren't taking effect
 
@@ -170,7 +278,12 @@ Prompts are hot-read on every `render()`, so a saved edit applies to the *next* 
 no restart needed. If a change isn't landing:
 
 - Check for a `<role>.<vendor>.md` file shadowing the generic one; `resolve_prompt_file` prefers
-  the specific.
+  the specific — and it prefers it *across the whole search path*, so a packaged
+  `implement.claude.md` would beat your `implement.md` in an `ORCHESTRA_PROMPTS` directory.
+- Check `ORCHESTRA_PROMPTS`. Directories on it are searched before the packaged prompts, per
+  file, and `base.md` participates too — so an override you forgot about can shadow a file you
+  are currently editing. `FileNotFoundError: no prompt file for role …` prints every directory
+  it looked in.
 - Confirm you edited the right section: `# System` vs `# Task`.
 - Remember `prompt_overrides[role]` in state is appended **after** the file's system content and
   will win a contradiction.

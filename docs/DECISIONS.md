@@ -263,3 +263,179 @@ What this costs, plainly:
 - Kill classification depends on the marker *and* a failed call. An agent that dies without a
   marker (timeout, crash) still costs an ordinary loop iteration, which is the pre-existing
   behaviour and deliberately unchanged.
+
+---
+
+## 18. `reset` and `rm` are two verbs, and `clean -fd` never `-fdx`
+
+**Context.** Agents produce work you want to throw away. Two different requests hide behind
+"throw it away": *undo what the agents wrote to the code*, and *this run never happened*. One
+command with a flag would make the reversible case and the unrecoverable case one keystroke
+apart.
+
+**Choice.** `orchestra reset` does `git reset --hard <base_ref>` plus `git clean -fd` in the
+worktree and touches nothing else — the run stays resumable, the artifacts stay readable, the
+branch, registry rows and checkpoints all survive. `orchestra rm` deletes the lot: worktrees,
+branches, `runs/<id>/`, registry rows, checkpointer threads. Both refuse while a pass is driving
+the run, both confirm unless `--yes`, and a `run_id` that resolves outside `runs_root` is a
+`BadParameter` — it reaches `shutil.rmtree`, so `../..` must be a parse error rather than a
+deletion.
+
+**Consequence.** The safe operation is the one people will reach for, and the destructive one
+says out loud which worktrees and branches it is about to destroy.
+
+`clean -fd` and deliberately not `-fdx`: `-x` also removes *ignored* files, which in a worktree
+branched from a real repository means the `.env`, the virtualenv and the build cache the human
+put there. Discarding the agent's work must not cost the user theirs. The consequence to accept
+is that a reset worktree can still contain agent-written files that happen to be gitignored.
+
+Ordering inside `rm` is load-bearing, and was verified against real git rather than reasoned
+about: after a bare `rm -rf` of the worktree directory the *target repo* still lists the
+worktree, marked `prunable`, and `git branch -D` refuses with "cannot delete branch 'x' used by
+worktree at …". So `git worktree remove` + `prune` has to happen before the branch delete, and
+both before `shutil.rmtree`. Cleanup also runs over whatever state is left — a crashed run has
+directories with no registry rows, a hand-deleted directory leaves a row with nothing under it —
+so item ids are collected from the registry *and* from disk, and "already gone" is success.
+
+---
+
+## 19. One driver per run, enforced by `flock` rather than by comparing pids
+
+**Context.** `run.pid` existed as a liveness marker for the UI. It was also, implicitly, the
+mutual exclusion — and it is not one. Two `orchestra resume` processes were measured driving a
+single run at once, producing duplicate agent calls and *two* `implement` agents writing the
+same git worktree.
+
+**Choice.** `cli._pidfile` takes an `fcntl.flock(LOCK_EX | LOCK_NB)` on `runs/<id>/run.lock` for
+the duration of a pass. `run.pid` stays, and stays best-effort.
+
+**Consequence.** A pid comparison needs a liveness check, and a liveness check needs a reaper for
+the stale file a crash leaves behind — and pid reuse makes the check wrong anyway. The kernel
+releases an flock when the holder dies however it dies, so a crashed run leaves a stale `run.pid`
+and an *unlocked* `run.lock`, and the next pass simply takes it. Nothing reaps anything.
+
+`LOCK_NB`, so a second pass fails immediately and loudly instead of queueing behind an agent that
+may run for an hour. `run.pid` is kept alongside because flock exposes no owner: it is the only
+way to name the holder in the error message, and the only thing the UI's liveness probe and
+`reset`/`rm`'s "is this run alive" check can read. The server's `/resume`, `/reset` and `DELETE`
+409 on the same signal, so the failure surfaces as a refused button rather than as a spawned
+process that exits 1 into a log.
+
+---
+
+## 20. Stop an agent by its process group — but only when the pid leads one
+
+**Context.** An agent CLI is not one process. It spawns MCP servers, language servers and node
+daemons, which inherit its stdout. `BaseRunner.run` read stdout to EOF, which never arrives while
+any of them holds the pipe: a 3s timeout was measured hanging past 45s, and the UI's kill left
+the run wedged rather than pausing it.
+
+**Choice.** Spawn agents with `start_new_session=True`; wait on `proc.wait(timeout=…)` rather
+than on the pipe; join the reader threads with a bound; and on timeout or kill signal the whole
+process *group*, guarded on `os.getpgid(pid) == pid`.
+
+**Consequence.** The timeout and the kill button are now enforceable, at the cost of possibly
+losing a trailing line of output — the readers are abandoned after `_DRAIN_GRACE_S`, because what
+a descendant is doing with the pipe is not that call's problem.
+
+The group-leader guard is not a formality. `start_new_session` is what makes an agent its own
+group leader, so its group is exactly its own tree and can never contain the orchestrator. A pid
+this process did *not* spawn is generally not a leader, its group is the server's own, and
+`killpg` on it takes down the UI and every run with it. That is not hypothetical: before the
+guard landed, killing the wrong thing killed the test suite (exit 143). Both `_kill_tree` in
+`runners/base.py` and `_terminate` in `server.py` check it and fall back to signalling the single
+pid.
+
+Related, same wave: the kill marker is now scoped to the invocation it aimed at (`role`,
+`iteration`, `pid`). An unscoped `control.json` written for an agent that finished before the
+signal landed used to sit in the item directory waiting to dress up some later, unrelated
+failure as a deliberate kill. A marker naming a different invocation is stale by definition —
+removed and ignored. A marker with no scope at all is still honoured, so a hand-written one keeps
+working.
+
+---
+
+## 21. The orchestrator commits the work; the agent never does
+
+**Context.** No prompt asks an agent to commit, and `base.md` forbids agents destructive git
+precisely so the orchestrator can own the branch. The consequence went unnoticed: the branch tip
+stayed at `base_ref` and the entire change lived as uncommitted worktree state. `git merge
+orchestra/<run>/<item>` was a no-op, and `remove_worktree`'s documented promise that the branch
+keeps the work recoverable was false in the normal case.
+
+**Choice.** `finalize` calls `workspace.commit_worktree` — `git add -A`, then commit unless the
+tree is clean — before marking the item done.
+
+**Consequence.** The branch is now worth what the docs always claimed. This matters far more than
+it did a week ago, because `orchestra rm` deletes worktrees for a living.
+
+Committing in `finalize` rather than asking the agent keeps the orchestrator the only writer of
+history, the same way it already owns branches and artifact paths — and it does not require every
+future prompt to remember. It is idempotent (a clean tree commits nothing and returns False)
+because `finalize` re-runs on replay, per rule 2. A commit failure logs a warning and does not
+fail the item: the change is still on disk and still in the diff artifact, which beats a `failed`
+row. Work from a run that never reaches `finalize` is still uncommitted, and `rm` will take it.
+
+---
+
+## 22. Config files: a flag beats a project file beats a user file, and unknown keys are errors
+
+**Context.** A realistic invocation had grown to six or seven repeated flags, and "this repo
+always reviews with codex at xhigh and branches off develop" is a property of the repo, not of
+your shell history.
+
+**Choice.** `./orchestra.toml`, then `~/.orchestra/config.toml`, then built-in defaults; an
+explicit flag always wins. `--config FILE` replaces the search rather than adding to it.
+`tomllib` is stdlib, so this cost no dependency (`AGENTS.md` forbids adding one). Sections are
+allow-listed: `[defaults]`, `[agent_specs.<role>]`, `[prompt_overrides]`, `[server]`, with an
+allow-list of keys inside `[defaults]` and `[server]`.
+
+**Consequence.** Two costs, both accepted deliberately. Every config-backed CLI option had to
+default to `None`, because `pick()` needs "not passed" to stay distinguishable from "passed the
+default" — and `--gates ""` had to keep meaning *no gates at all*, so gates are parsed before
+`pick` sees them. And a typo'd key is a loud `BadParameter` rather than a setting that silently
+does nothing, which is the failure mode config files are notorious for.
+
+Merging is one level deep, which is exactly what `[agent_specs.implement]` needs: restaffing one
+role must not wipe the other three. `config.py` validates *shape* only; `AgentSpec` validates
+specs, so a bad vendor fails at the command rather than five minutes into a run. Naming a file
+that does not exist is an error rather than a silent fallback — if you named it, you meant it.
+
+---
+
+## 23. `ORCHESTRA_PROMPTS` is a per-file search path
+
+**Context.** Decision 9 says prompts are the actual product and are tuned constantly. For anyone
+who installs the package rather than working in this repo, the only way to tune one was to edit
+the installed files — which the next `pip install --upgrade` overwrites.
+
+**Choice.** A `PATH`-style env var of directories searched before the packaged ones. Resolution
+is per *file*, and `base.md` participates.
+
+**Consequence.** Overriding `implement.md` does not mean copying the other four, which is what a
+whole-directory override would have forced. Because `base.md` is on the path too, the house rules
+every agent receives are replaceable wholesale rather than only appendable — `prompt_overrides`
+already covered "append a paragraph", and the two are now genuinely different tools.
+
+Directories are searched in order, and both candidate names (`<role>.<vendor>.md`, then
+`<role>.md`) are tried within each before moving on. Directory-first is the point: the other way
+round, adding a vendor-specific file to the package in some later release would silently outrank
+a user's `implement.md` that had been working until then, for no reason visible to them.
+
+---
+
+## 24. A crashed item is remembered, not re-driven
+
+**Context.** A work item whose node raised was re-driven by every later parent pass, forever.
+The `max_iterations` backstop cannot help: a node that raises never commits its state update, so
+the child's iteration counter never advances.
+
+**Choice.** `RunState.failed_items` maps `item_id -> error`. `spawn_children` skips a remembered
+item and re-reports the stored row; sending that item any decision clears the entry and retries
+it.
+
+**Consequence.** A deterministic crash costs one agent call instead of one per pass forever, and
+the failure stays visible in every subsequent pass's output rather than being rediscovered. The
+retry path is deliberately "any decision" — the human is answering a `failed` row, and there is
+no gate to be precise about. `RunnerError` is still re-raised rather than recorded, so a runaway
+loop in a test surfaces as an exception instead of hiding behind a `failed` row.
