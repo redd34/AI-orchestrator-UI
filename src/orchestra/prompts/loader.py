@@ -13,6 +13,7 @@ field the model declares.
 
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 
@@ -23,6 +24,22 @@ from orchestra.schemas import PromptBundle
 PROMPTS_DIR = Path(__file__).parent
 
 BASE_FILE = "base.md"
+
+# Where else to look for a prompt file before falling back to the ones shipped in this
+# package. Tuning prompts is the actual product (DECISIONS #9), and without this the only
+# way to change one is to edit the installed package — which `pip install --upgrade`
+# then overwrites. Resolution is per *file*, so overriding `implement.md` alone does not
+# mean copying the other four.
+PROMPTS_PATH_ENV = "ORCHESTRA_PROMPTS"
+
+
+def prompt_search_path() -> list[Path]:
+    """Directories to search, most specific first. Read per call, never cached: the
+    whole prompt layer is hot-read so a prompt can be edited between iterations."""
+    raw = os.environ.get(PROMPTS_PATH_ENV, "")
+    dirs = [Path(part).expanduser() for part in raw.split(os.pathsep) if part.strip()]
+    return [*dirs, PROMPTS_DIR]
+
 
 # Mirrors orchestra.schemas.Verdict. Kept honest by
 # test_verdict_contract_lists_every_field_in_the_schema.
@@ -72,15 +89,28 @@ def resolve_prompt_file(role: str, vendor: str) -> Path:
     """Prefer `<role>.<vendor>.md` when it exists, else `<role>.md`.
 
     The vendor-specific files are a hook, not a default: one is added only when a vendor
-    demonstrably needs different handling.
+    demonstrably needs different handling. Each candidate is tried across the whole
+    search path before the next: a user's `implement.claude.md` beats the packaged
+    `implement.claude.md`, and both beat any `implement.md`.
     """
-    specific = PROMPTS_DIR / f"{role}.{vendor}.md"
-    if specific.exists():
-        return specific
-    generic = PROMPTS_DIR / f"{role}.md"
-    if not generic.exists():
-        raise FileNotFoundError(f"no prompt file for role {role!r} (looked in {PROMPTS_DIR})")
-    return generic
+    search = prompt_search_path()
+    for name in (f"{role}.{vendor}.md", f"{role}.md"):
+        for directory in search:
+            candidate = directory / name
+            if candidate.exists():
+                return candidate
+    looked = os.pathsep.join(str(d) for d in search)
+    raise FileNotFoundError(f"no prompt file for role {role!r} (looked in {looked})")
+
+
+def resolve_base_file() -> Path:
+    """`base.md` follows the same search path — a user who disagrees with the house
+    rules can replace them wholesale rather than only appending an override."""
+    for directory in prompt_search_path():
+        candidate = directory / BASE_FILE
+        if candidate.exists():
+            return candidate
+    return PROMPTS_DIR / BASE_FILE
 
 
 def render(role: str, vendor: str, ctx: dict, override: str | None = None) -> PromptBundle:
@@ -90,7 +120,7 @@ def render(role: str, vendor: str, ctx: dict, override: str | None = None) -> Pr
     per-run `prompt_overrides[role]` from graph state). User = the role's task section
     with the output contract appended.
     """
-    base_system, _ = _split_sections(_read(PROMPTS_DIR / BASE_FILE))
+    base_system, _ = _split_sections(_read(resolve_base_file()))
     role_system, role_task = _split_sections(_read(resolve_prompt_file(role, vendor)))
 
     system_parts = [_tpl(base_system, ctx), _tpl(role_system, ctx)]

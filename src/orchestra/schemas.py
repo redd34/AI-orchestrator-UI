@@ -186,6 +186,11 @@ class RunState(TypedDict, total=False):
     # Keyed by item_id: the decision that resumes a child paused at one of its own gates.
     # Consumed by the parent on use, so a stale answer never clears the next gate.
     resume_decisions: dict[str, Any]
+    # item_id -> the error that killed it. A node that *raises* never commits its state
+    # update, so the child's iteration counter does not advance and `max_iterations`
+    # can never fire: without this the item would be re-driven — and re-paid for — by
+    # every later parent pass, forever. Cleared by sending that item any decision.
+    failed_items: dict[str, str]
     results: Annotated[list[dict], operator.add]
 
 

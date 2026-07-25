@@ -631,3 +631,93 @@ def test_load_items_accepts_json_file(tmp_path, repo):
     rows = latest_results(result)
     assert rows[0]["status"] == "done"
     assert stub.call_count == 2  # investigate/investigation_review never ran
+
+
+def test_a_crashed_item_is_not_re_driven_by_every_later_pass(repo, tmp_path):
+    """A node that raises never commits its state update, so the child's iteration
+    counter never advances and max_iterations can never fire. Without a backstop the
+    item is re-driven — and re-paid for — on every later pass, forever."""
+    from orchestra.graph import build_run_graph
+
+    calls: list[str] = []
+
+    class CrashOnSecondItem(BaseRunner):
+        vendor = "stub"
+
+        def build_argv(self, spec, bundle, cwd, tmpdir):
+            raise RunnerError("no processes here")
+
+        def run(self, spec, bundle, cwd, *, expect_json=True, log_prefix=None, meta=None):
+            calls.append(str(cwd))
+            if "i2" in str(cwd):
+                raise OSError("disk on fire")
+            return RunnerResult(ok=True, raw_stdout="{}", parsed=APPROVE)
+
+    graph = build_run_graph(
+        checkpointer=InMemorySaver(), runner_factory=lambda spec: CrashOnSecondItem()
+    )
+    state = {
+        "run_id": "r-crash",
+        "start_at": "items",
+        "items": [ITEM_A, {"item_id": "i2", "title": "B", "description": "d", "acceptance": []}],
+        "target_repo": str(repo),
+        "base_ref": "main",
+        "runs_root": str(tmp_path / "runs"),
+        "agent_specs": STUB_SPECS,
+        "gates": ["investigation"],
+        "max_iterations": 3,
+    }
+    cfg = {"configurable": {"thread_id": "r-crash"}}
+    graph.invoke(state, cfg)
+    after_first = len([c for c in calls if "i2" in c])
+    assert after_first >= 1
+
+    # Two more passes answering the *other* item's gate. i2 must not be touched.
+    for _ in range(2):
+        graph.invoke({"resume_decisions": {"i1": {"decision": "abort"}}}, cfg)
+    assert len([c for c in calls if "i2" in c]) == after_first, (
+        "the crashed item was re-driven by a pass that was answering a different item"
+    )
+
+    rows = {row["item_id"]: row for row in latest_results(graph.get_state(cfg).values)}
+    assert rows["i2"]["status"] == "failed"
+    assert "disk on fire" in rows["i2"]["error"]
+
+
+def test_a_decision_clears_a_failed_item_so_it_can_be_retried(repo, tmp_path):
+    """Remembering a failure must not make it permanent — sending the item a decision
+    is how a human says 'I fixed the cause, try again'."""
+    from orchestra.graph import build_run_graph
+
+    attempts: list[int] = []
+
+    class FailsOnce(BaseRunner):
+        vendor = "stub"
+
+        def build_argv(self, spec, bundle, cwd, tmpdir):
+            raise RunnerError("no processes here")
+
+        def run(self, spec, bundle, cwd, *, expect_json=True, log_prefix=None, meta=None):
+            attempts.append(1)
+            if len(attempts) == 1:
+                raise OSError("transient")
+            return RunnerResult(ok=True, raw_stdout="{}", parsed=APPROVE)
+
+    graph = build_run_graph(checkpointer=InMemorySaver(), runner_factory=lambda spec: FailsOnce())
+    state = {
+        "run_id": "r-retry",
+        "start_at": "items",
+        "items": [ITEM_A],
+        "target_repo": str(repo),
+        "base_ref": "main",
+        "runs_root": str(tmp_path / "runs"),
+        "agent_specs": STUB_SPECS,
+        "gates": ["investigation"],
+        "max_iterations": 3,
+    }
+    cfg = {"configurable": {"thread_id": "r-retry"}}
+    graph.invoke(state, cfg)
+    assert latest_results(graph.get_state(cfg).values)[0]["status"] == "failed"
+
+    graph.invoke({"resume_decisions": {"i1": {"decision": "retry"}}}, cfg)
+    assert latest_results(graph.get_state(cfg).values)[0]["status"] != "failed"

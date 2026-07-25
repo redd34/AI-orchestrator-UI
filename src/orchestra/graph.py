@@ -377,6 +377,14 @@ def build_run_graph(
         row["error"] = f"{type(exc).__name__}: {exc}"
         return row
 
+    def _failed_row(state: RunState, item: dict, error: str) -> dict:
+        """Re-report a remembered failure without touching the child thread."""
+        thread_id = f"{state['run_id']}::{item['item_id']}"
+        row = _row(item, thread_id, {}, [])
+        row["status"] = "failed"
+        row["error"] = error
+        return row
+
     def spawn_children(state: RunState) -> dict:
         """Drive every item's thread once. Safe to re-run: see the module docstring."""
         items = state.get("items") or []
@@ -389,21 +397,34 @@ def build_run_graph(
                 len(items),
             )
 
+        failed = dict(state.get("failed_items") or {})
         rows = []
         for item in items:
+            item_id = item["item_id"]
+            if item_id in failed and item_id not in decisions:
+                # Already known broken and nobody asked to retry it. Driving it again
+                # would spend another agent call on the same crash — and because the
+                # crash prevents the iteration counter committing, there is no
+                # max_iterations backstop to stop that repeating forever.
+                log.info("item %s is failed; send it a decision to retry", item_id)
+                rows.append(_failed_row(state, item, failed[item_id]))
+                continue
             try:
                 rows.append(_drive(state, item, decisions))
+                failed.pop(item_id, None)
             except RunnerError:
                 # A programming error or a scripted test runner that ran dry. Swallowing
                 # it would hide a runaway loop behind a "failed" row.
                 raise
             except Exception as exc:
-                log.error("item %s failed: %s", item["item_id"], exc)
-                rows.append(_error_row(state, item, exc))
+                log.error("item %s failed: %s", item_id, exc)
+                row = _error_row(state, item, exc)
+                failed[item_id] = row["error"]
+                rows.append(row)
         _record_run(state, _run_status(rows))
         # Decisions are consumed: leaving them in state would silently answer the *next*
         # gate each child reaches with the answer a human gave to the previous one.
-        return {"results": rows, "resume_decisions": {}}
+        return {"results": rows, "resume_decisions": {}, "failed_items": failed}
 
     # ---- routers -------------------------------------------------------
 

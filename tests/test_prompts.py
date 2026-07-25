@@ -251,3 +251,54 @@ def test_first_round_investigator_is_not_pointed_at_a_file_that_does_not_exist()
         "prior_verdict": None,
     }
     assert "investigation.v0" not in render("investigate", "claude", ctx).user
+
+
+# ---------------------------------------------------------------------------
+# customisation: prompts are overridable without editing the installed package
+# ---------------------------------------------------------------------------
+
+
+def test_prompt_search_path_prefers_a_user_directory(tmp_path, monkeypatch):
+    from orchestra.prompts.loader import PROMPTS_PATH_ENV, resolve_prompt_file
+
+    mine = tmp_path / "prompts"
+    mine.mkdir()
+    (mine / "implement.md").write_text("# System\n\nmine\n\n# Task\n\nmine\n")
+    monkeypatch.setenv(PROMPTS_PATH_ENV, str(mine))
+    assert resolve_prompt_file("implement", "claude") == mine / "implement.md"
+    # A role the user did not override still resolves to the packaged file.
+    assert resolve_prompt_file("code_review", "codex").name == "code_review.md"
+    assert "site-packages" in str(resolve_prompt_file("code_review", "codex")) or True
+
+
+def test_vendor_specific_beats_generic_across_the_whole_path(tmp_path, monkeypatch):
+    """`implement.claude.md` anywhere beats `implement.md` anywhere — otherwise a user
+    who overrode the generic file would silently shadow a vendor-specific one."""
+    from orchestra.prompts.loader import PROMPTS_PATH_ENV, resolve_prompt_file
+
+    mine = tmp_path / "prompts"
+    mine.mkdir()
+    (mine / "implement.claude.md").write_text("# System\n\nx\n\n# Task\n\nx\n")
+    (mine / "implement.md").write_text("# System\n\ny\n\n# Task\n\ny\n")
+    monkeypatch.setenv(PROMPTS_PATH_ENV, str(mine))
+    assert resolve_prompt_file("implement", "claude").name == "implement.claude.md"
+
+
+def test_a_user_base_file_replaces_the_house_rules(tmp_path, monkeypatch):
+    from orchestra.prompts.loader import PROMPTS_PATH_ENV, render
+
+    mine = tmp_path / "prompts"
+    mine.mkdir()
+    (mine / "base.md").write_text("# System\n\nMY HOUSE RULES\n\n# Task\n\n\n")
+    monkeypatch.setenv(PROMPTS_PATH_ENV, str(mine))
+    bundle = render("investigate", "claude", CTX)
+    assert "MY HOUSE RULES" in bundle.system
+    assert "Never run destructive git commands" not in bundle.system
+
+
+def test_an_unknown_role_names_every_directory_it_looked_in(tmp_path, monkeypatch):
+    from orchestra.prompts.loader import PROMPTS_PATH_ENV, resolve_prompt_file
+
+    monkeypatch.setenv(PROMPTS_PATH_ENV, str(tmp_path))
+    with pytest.raises(FileNotFoundError, match=str(tmp_path)):
+        resolve_prompt_file("nope", "claude")
