@@ -324,6 +324,13 @@ def run(
             help="Comma-separated human gates: items, investigation, final. Empty for none.",
         ),
     ] = None,
+    skip_investigation: Annotated[
+        bool | None,
+        typer.Option(
+            "--skip-investigation/--no-skip-investigation",
+            help="Send every item straight to implement, skipping the investigation loop.",
+        ),
+    ] = None,
     runs_root: Annotated[
         Path | None,
         typer.Option("--runs-root", help="Where worktrees and artifacts go (default ./runs)."),
@@ -358,6 +365,9 @@ def run(
     parsed_gates = pick(config, "defaults", "gates", parsed_gates, list(DEFAULT_GATES))
     runs_root = pick(config, "defaults", "runs_root", runs_root, None)
     repo = pick(config, "defaults", "repo", repo, None)
+    # Tri-state: unset lets the config file decide, so --no-skip-investigation can turn off
+    # a project default that enables it.
+    skip_investigation = pick(config, "defaults", "skip_investigation", skip_investigation, False)
     if repo is None:
         raise typer.BadParameter("provide --repo, or set defaults.repo in a config file")
     repo = Path(repo)
@@ -414,6 +424,7 @@ def run(
         "gates": list(parsed_gates),
         "max_iterations": max_iterations,
         "max_parallel": max_parallel,
+        "skip_investigation": bool(skip_investigation),
     }
     if items:
         state["items_file"] = str(items.resolve())

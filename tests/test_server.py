@@ -596,3 +596,27 @@ def test_index_served(client):
 def test_static_assets_served(client):
     assert client.get("/static/app.js").status_code == 200
     assert client.get("/static/app.css").status_code == 200
+
+
+def test_launch_passes_skip_investigation_to_the_cli(client, monkeypatch):
+    import orchestra.server as server
+
+    spawned = []
+    monkeypatch.setattr(server, "SPAWN", lambda argv: spawned.append(argv) or 1)
+    response = client.post(
+        "/api/runs",
+        json={"repo": "/tmp/x", "goal": "do it", "skip_investigation": True},
+    )
+    assert response.status_code == 200
+    (argv,) = spawned
+    assert "--skip-investigation" in argv
+
+
+def test_launch_omits_the_flag_when_it_was_not_asked_for(client, monkeypatch):
+    import orchestra.server as server
+
+    spawned = []
+    monkeypatch.setattr(server, "SPAWN", lambda argv: spawned.append(argv) or 1)
+    client.post("/api/runs", json={"repo": "/tmp/x", "goal": "do it"})
+    (argv,) = spawned
+    assert "--skip-investigation" not in argv

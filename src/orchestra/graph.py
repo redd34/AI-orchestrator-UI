@@ -83,6 +83,12 @@ def parse_items_file(path: Path | str) -> list[dict]:
     Top-level bullets are items; *indented* bullets are the acceptance criteria of the
     item above them, which is how these files are actually written. Headings and prose
     are ignored, and a `[ ]`/`[x]` checkbox marker is stripped.
+
+    `skip_investigation` is deliberately *absent* from the dicts returned here. Markdown
+    bullets have no syntax for it, so the parser has no opinion — and `normalize_items`
+    reads an absent key as "take the run-wide default". Emitting the model's `False`
+    would look identical to a human explicitly asking for investigation, and would
+    silently override `--skip-investigation` for every item in the file.
     """
     items: list[dict] = []
     for raw in Path(path).read_text(encoding="utf-8").splitlines():
@@ -96,7 +102,7 @@ def parse_items_file(path: Path | str) -> list[dict]:
                 items.append(
                     WorkItem(
                         item_id=f"item-{len(items) + 1}", title=title, description=title
-                    ).model_dump()
+                    ).model_dump(exclude={"skip_investigation"})
                 )
             continue
         sub = _SUB_BULLET.match(line)
@@ -107,12 +113,16 @@ def parse_items_file(path: Path | str) -> list[dict]:
     return items
 
 
-def normalize_items(raw: Any) -> list[dict]:
+def normalize_items(raw: Any, *, default_skip: bool = False) -> list[dict]:
     """Coerce anything item-shaped into valid `WorkItem` dicts with unique ids.
 
     The master is an LLM and the edited list at the items gate is hand-typed, so neither
     can be trusted to carry an `item_id` — and `item_id` is what a child's thread id and
     worktree are derived from, so duplicates would make two items share one worktree.
+
+    `default_skip` is the run-wide setting. An item that says nothing about investigation
+    takes it; an item carrying an explicit value keeps that value, so "skip the whole run
+    except this one item" stays expressible.
     """
     if not isinstance(raw, list):
         return []
@@ -132,13 +142,14 @@ def normalize_items(raw: Any) -> list[dict]:
             candidate = f"{item_id}-{suffix}"
         seen.add(candidate)
         acceptance = entry.get("acceptance")
+        explicit = entry.get("skip_investigation")
         items.append(
             WorkItem(
                 item_id=candidate,
                 title=title,
                 description=str(entry.get("description") or title),
                 acceptance=[str(a) for a in (acceptance or []) if str(a).strip()],
-                skip_investigation=bool(entry.get("skip_investigation")),
+                skip_investigation=default_skip if explicit is None else bool(explicit),
             ).model_dump()
         )
     return items
@@ -279,7 +290,7 @@ def build_run_graph(
                 raw = json.loads(path.read_text(encoding="utf-8"))
             else:
                 raw = parse_items_file(path)
-        items = normalize_items(raw)
+        items = normalize_items(raw, default_skip=bool(state.get("skip_investigation")))
         _record_run(state, "running")
         if not items:
             log.warning("run %s has no work items — nothing to spawn", state.get("run_id"))
@@ -327,7 +338,10 @@ def build_run_graph(
             log.error("master decompose failed: %s", result.error)
             return {"items": []}
 
-        items = normalize_items((result.parsed or {}).get("items"))
+        items = normalize_items(
+            (result.parsed or {}).get("items"),
+            default_skip=bool(state.get("skip_investigation")),
+        )
         if not items:
             log.error("master decompose returned no usable items: %s", result.raw_stdout[:500])
         return {"items": items}
@@ -349,7 +363,9 @@ def build_run_graph(
             _record_run(state, "aborted")
             return {"items": []}
         if edited is not None:
-            return {"items": normalize_items(edited)}
+            return {
+                "items": normalize_items(edited, default_skip=bool(state.get("skip_investigation")))
+            }
         return {}
 
     def _drive(state: RunState, item: dict, decisions: dict) -> dict:

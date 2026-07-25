@@ -65,3 +65,5 @@ dialog fieldset label { display: flex; gap: 8px; align-items: center; margin: 6p
 dialog fieldset select { width: auto; flex: 1; }
 dialog menu { display: flex; justify-content: flex-end; gap: 8px; padding: 0; margin-top: 14px; }
 #launch-error { color: var(--bad); min-height: 18px; }
+dialog label.check { display: flex; gap: 8px; align-items: center; }
+dialog label.check input { width: auto; margin: 0; flex: none; }

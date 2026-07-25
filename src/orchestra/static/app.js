@@ -468,6 +468,7 @@ $("#new-run-form").onsubmit = async (event) => {
     base_ref: String(form.get("base_ref") || "main"),
     gates: String(form.get("gates") ?? "").split(",").map((s) => s.trim()).filter(Boolean),
     max_iterations: Number(form.get("max_iterations") || 3),
+    skip_investigation: form.get("skip_investigation") === "on",
     agent_specs: specs,
   };
   const body = String(form.get("body") ?? "").trim();
@@ -476,8 +477,11 @@ $("#new-run-form").onsubmit = async (event) => {
     payload.goal = body;
   } else {
     payload.items = body.split("\n").map((s) => s.trim()).filter(Boolean).map((line) => {
-      const skip = /\[skip\]\s*$/i.test(line);
-      return { title: line.replace(/\[skip\]\s*$/i, "").trim(), skip_investigation: skip };
+      const item = { title: line.replace(/\[skip\]\s*$/i, "").trim() };
+      // Only [skip] sets the key. An explicit false here would read as "this item asked
+      // to be investigated" and would override the run-wide checkbox for every line.
+      if (/\[skip\]\s*$/i.test(line)) { item.skip_investigation = true; }
+      return item;
     });
   }
   try {

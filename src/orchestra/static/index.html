@@ -48,6 +48,8 @@
         <label>Goal / items <textarea name="body" rows="6"
           placeholder="goal text, or one item per line; append [skip] to skip investigation"></textarea></label>
         <label>Gates <input name="gates" value="investigation,final"></label>
+        <label class="check"><input name="skip_investigation" type="checkbox">
+          Skip investigation — every item goes straight to implement</label>
         <label>Max iterations <input name="max_iterations" type="number" value="3" min="1"></label>
         <fieldset id="staffing"><legend>Staffing (vendor per role)</legend></fieldset>
         <p id="launch-error"></p>

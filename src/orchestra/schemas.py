@@ -183,6 +183,9 @@ class RunState(TypedDict, total=False):
     gates: list[str]
     max_iterations: int
     max_parallel: int
+    # Run-wide default for WorkItem.skip_investigation. An item carrying its own explicit
+    # value still wins, so "skip everything except this one" stays expressible.
+    skip_investigation: bool
     # Keyed by item_id: the decision that resumes a child paused at one of its own gates.
     # Consumed by the parent on use, so a stale answer never clears the next gate.
     resume_decisions: dict[str, Any]

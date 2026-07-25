@@ -98,6 +98,7 @@ class LaunchRequest(BaseModel):
     base_ref: str = "main"
     gates: list[str] | None = None
     max_iterations: int = 3
+    skip_investigation: bool = False
     agent_specs: dict[str, dict] | None = None
 
     @model_validator(mode="after")
@@ -456,6 +457,8 @@ def create_app(runs_root: Path, db_path: Path | None = None) -> FastAPI:
         ]
         if request.gates is not None:
             argv += ["--gates", ",".join(request.gates)]
+        if request.skip_investigation:
+            argv.append("--skip-investigation")
         if request.goal:
             argv += ["--goal", request.goal]
         else:

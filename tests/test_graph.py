@@ -607,6 +607,38 @@ def test_normalize_items_carries_skip_flag():
     assert items[1]["skip_investigation"] is True
 
 
+def test_default_skip_applies_when_an_item_is_silent():
+    from orchestra.graph import normalize_items
+
+    items = normalize_items([{"title": "a"}], default_skip=True)
+    assert items[0]["skip_investigation"] is True
+
+
+def test_default_skip_is_false_by_default():
+    from orchestra.graph import normalize_items
+
+    assert normalize_items([{"title": "a"}])[0]["skip_investigation"] is False
+
+
+def test_explicit_item_value_beats_the_run_default():
+    from orchestra.graph import normalize_items
+
+    # Skipping a whole run but investigating one item must stay expressible.
+    items = normalize_items(
+        [{"title": "a", "skip_investigation": False}, {"title": "b"}],
+        default_skip=True,
+    )
+    assert items[0]["skip_investigation"] is False
+    assert items[1]["skip_investigation"] is True
+
+
+def test_explicit_true_survives_a_false_default():
+    from orchestra.graph import normalize_items
+
+    items = normalize_items([{"title": "a", "skip_investigation": True}], default_skip=False)
+    assert items[0]["skip_investigation"] is True
+
+
 def test_load_items_accepts_json_file(tmp_path, repo):
     import json
 
