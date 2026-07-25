@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 
@@ -334,3 +335,55 @@ def test_show_reports_what_a_paused_item_is_waiting_for(repo, tmp_path, db, stub
     assert "awaiting_gate" in output
     assert "investigation" in output
     assert f"orchestra resume {run_id} --item item-1 --decision approve" in output
+
+
+# ---------------------------------------------------------------------------
+# run.pid liveness
+# ---------------------------------------------------------------------------
+
+
+def test_run_writes_and_clears_pidfile(repo, tmp_path, db, stub, items_file, monkeypatch):
+    """While a pass is driving agents, run.pid names the driving process."""
+    stub.responses.extend(ROUND)
+    observed = {}
+    real_render = cli._render_pass
+
+    def spy(run_id, result):
+        pidfile = tmp_path / "runs" / run_id / "run.pid"
+        observed["existed"] = pidfile.exists()
+        observed["content"] = pidfile.read_text() if pidfile.exists() else None
+        observed["run_id"] = run_id
+        return real_render(run_id, result)
+
+    monkeypatch.setattr(cli, "_render_pass", spy)
+    result = _start(repo, tmp_path, items_file, "--gates", "")
+    assert result.exit_code == 0, result.output
+    assert observed["existed"], "run.pid must exist while the pass is live"
+    assert observed["content"] == str(os.getpid())
+    # After the command returns, the pidfile is gone: the process is no longer driving.
+    assert not (tmp_path / "runs" / observed["run_id"] / "run.pid").exists()
+
+
+def test_resume_writes_and_clears_pidfile(repo, tmp_path, db, stub, items_file, monkeypatch):
+    """A resume pass drives agents too, so it must claim the same marker."""
+    stub.responses.extend([REPORT, APPROVE, REPORT, APPROVE])
+    run_id = _run_id(_ok(_start(repo, tmp_path, items_file, "--gates", "investigation")))
+
+    observed = {}
+    real_render = cli._render_pass
+
+    def spy(rid, result):
+        observed["existed"] = (tmp_path / "runs" / rid / "run.pid").exists()
+        return real_render(rid, result)
+
+    monkeypatch.setattr(cli, "_render_pass", spy)
+    _ok(_invoke("resume", run_id, "--item", "item-1", "--decision", "approve"))
+    assert observed["existed"], "run.pid must exist while a resume pass is live"
+    assert not (tmp_path / "runs" / run_id / "run.pid").exists()
+
+
+def test_pid_alive():
+    from orchestra.cli import pid_alive
+
+    assert pid_alive(os.getpid())
+    assert not pid_alive(2**22 + 12345)  # far above any default pid_max

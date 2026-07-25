@@ -75,6 +75,34 @@ def _cfg(run_id: str) -> dict:
     return {"configurable": {"thread_id": run_id}}
 
 
+def pid_alive(pid: int) -> bool:
+    """Signal-0 liveness probe. False for a dead or never-existing pid."""
+    try:
+        os.kill(pid, 0)
+    except (ProcessLookupError, OverflowError, ValueError):
+        return False
+    except PermissionError:
+        return True  # exists, owned by someone else
+    return True
+
+
+@contextmanager
+def _pidfile(runs_root: Path, run_id: str) -> Iterator[None]:
+    """Mark this process as the one driving the run, for the UI's liveness check.
+
+    Best-effort on cleanup: a crash leaves a stale file, which is exactly the case
+    the viewer detects by probing the pid inside it.
+    """
+    run_dir = runs_root / run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    pidfile = run_dir / "run.pid"
+    pidfile.write_text(str(os.getpid()), encoding="utf-8")
+    try:
+        yield
+    finally:
+        pidfile.unlink(missing_ok=True)
+
+
 @contextmanager
 def _open_run_graph() -> Iterator[tuple[Any, Store]]:
     """`SqliteSaver.from_conn_string` is a context manager — the graph is only usable inside it."""
@@ -253,9 +281,10 @@ def run(
     if items:
         state["items_file"] = str(items.resolve())
 
-    with _open_run_graph() as (graph, _store):
-        result = graph.invoke(state, _cfg(run_id))
-    _render_pass(run_id, result)
+    with _pidfile(Path(state["runs_root"]), run_id):
+        with _open_run_graph() as (graph, _store):
+            result = graph.invoke(state, _cfg(run_id))
+        _render_pass(run_id, result)
 
 
 @app.command()
@@ -353,27 +382,31 @@ def resume(
         # Interrupts on the *parent* thread are its items gate. Everything else is a child,
         # which is resumed by a fresh parent pass carrying the decision.
         parent_paused = any(task.interrupts for task in snapshot.tasks or ())
+        runs_root = Path(snapshot.values.get("runs_root") or Path.cwd() / "runs")
 
-        if item is None:
-            if not parent_paused:
-                typer.echo(
-                    f"run {run_id} is not paused at its items gate — name the work item with "
-                    f"--item; `orchestra show {run_id}` lists them",
-                    err=True,
-                )
-                raise typer.Exit(1)
-            result = graph.invoke(Command(resume={"decision": decision}), _cfg(run_id))
-        else:
-            if parent_paused:
-                typer.echo(
-                    f"run {run_id} is paused at its own items gate; resume it without --item",
-                    err=True,
-                )
-                raise typer.Exit(1)
-            payload = {"decision": decision, "extra": extra}
-            result = graph.invoke({"resume_decisions": {item: payload}}, _cfg(run_id))
+        with _pidfile(runs_root, run_id):
+            if item is None:
+                if not parent_paused:
+                    typer.echo(
+                        f"run {run_id} is not paused at its items gate — name the work item "
+                        f"with --item; `orchestra show {run_id}` lists them",
+                        err=True,
+                    )
+                    raise typer.Exit(1)
+                result = graph.invoke(Command(resume={"decision": decision}), _cfg(run_id))
+            else:
+                if parent_paused:
+                    typer.echo(
+                        f"run {run_id} is paused at its own items gate; resume it without --item",
+                        err=True,
+                    )
+                    raise typer.Exit(1)
+                payload = {"decision": decision, "extra": extra}
+                result = graph.invoke({"resume_decisions": {item: payload}}, _cfg(run_id))
 
-    _render_pass(run_id, result)
+            # Inside the context manager: `_render_pass` raises typer.Exit on a failed
+            # item, and `finally` still clears the marker.
+            _render_pass(run_id, result)
 
 
 if __name__ == "__main__":  # pragma: no cover
