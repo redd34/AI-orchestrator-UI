@@ -721,3 +721,21 @@ def test_a_decision_clears_a_failed_item_so_it_can_be_retried(repo, tmp_path):
 
     graph.invoke({"resume_decisions": {"i1": {"decision": "retry"}}}, cfg)
     assert latest_results(graph.get_state(cfg).values)[0]["status"] != "failed"
+
+
+def test_run_status_distinguishes_the_ways_a_run_can_end():
+    """`all([])` is True, so an empty run used to report success — and so did a run
+    every item of which was aborted."""
+    from orchestra.graph import _run_status
+
+    def row(status, interrupt=None):
+        return {"item_id": "i", "status": status, "interrupt": interrupt}
+
+    assert _run_status([]) == "empty"
+    assert _run_status([row("done")]) == "done"
+    assert _run_status([row("aborted")]) == "aborted"
+    assert _run_status([row("done"), row("aborted")]) == "done"
+    assert _run_status([row("failed")]) == "failed"
+    assert _run_status([row("done"), row("failed")]) == "failed"
+    assert _run_status([row("implementing")]) == "blocked"
+    assert _run_status([row("done", {"kind": "gate"})]) == "paused"

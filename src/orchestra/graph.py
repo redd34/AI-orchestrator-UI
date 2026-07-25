@@ -217,10 +217,22 @@ def _row(item: dict, thread_id: str, values: dict, pending: list[Any]) -> dict:
 
 
 def _run_status(rows: list[dict]) -> str:
+    """The run's status as its item rows imply it.
+
+    Three cases used to collapse into "done" and shouldn't have: `all([])` is True, so a
+    run with no items — an aborted item list, or a decomposition that produced nothing —
+    reported success; a run every item of which was aborted did too; and a failed item
+    was indistinguishable from a blocked one.
+    """
+    if not rows:
+        return "empty"
     if any(row["interrupt"] for row in rows):
         return "paused"
-    if all(row["status"] in _TERMINAL for row in rows):
-        return "done"
+    if any(row["status"] == "failed" for row in rows):
+        return "failed"
+    statuses = {row["status"] for row in rows}
+    if statuses <= _TERMINAL:
+        return "done" if "done" in statuses else "aborted"
     return "blocked"
 
 
