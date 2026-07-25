@@ -113,3 +113,15 @@ def test_real_cli_smoke(tmp_path):
     assert result.ok, result.error
     assert result.parsed is not None
     assert result.parsed["approved"] is True
+
+
+def test_effort_is_passed_through(tmp_path):
+    """Codex sends effort as model_reasoning_effort; Claude must not silently drop it,
+    or comparing the two vendors measures the wrong thing."""
+    argv = ClaudeRunner().build_argv(
+        AgentSpec(vendor="claude", effort="xhigh"),
+        PromptBundle(system="", user="u"),
+        tmp_path,
+        tmp_path,
+    )
+    assert argv[argv.index("--effort") + 1] == "xhigh"
