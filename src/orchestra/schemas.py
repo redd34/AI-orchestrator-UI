@@ -17,6 +17,11 @@ from pydantic import BaseModel, Field
 Vendor = Literal["claude", "codex", "cursor", "stub"]
 Role = Literal["investigate", "investigation_review", "implement", "code_review"]
 Effort = Literal["low", "medium", "high", "xhigh", "max"]
+# The depth ladder the orchestrator is allowed to choose from: low → medium → default,
+# where `None` *is* `default` — no level is passed and the vendor CLI uses its own.
+# Deliberately stops short of high/xhigh/max: depth selection may cap a review, never
+# escalate one past what the operator staffed.
+DEPTH_LADDER: tuple[Effort | None, ...] = ("low", "medium", None)
 Sandbox = Literal["read-only", "workspace-write", "danger-full-access"]
 Phase = Literal["investigation", "implementation", "done"]
 ItemStatus = Literal[
@@ -40,7 +45,10 @@ class AgentSpec(BaseModel):
 
     vendor: Vendor
     model: str | None = None
-    effort: Effort = "high"
+    # None is the `default` rung, not "unset": the runner passes no level at all and the
+    # vendor CLI uses its own. It is the top of DEPTH_LADDER, so BaseRunner gives it the
+    # longest timeout — see resolve_timeout, and the note on timeout_s below.
+    effort: Effort | None = "high"
     sandbox: Sandbox = "read-only"
     # None, not 600: a concrete default here is truthy, so it shadowed the effort
     # table in BaseRunner.run and every xhigh reviewer silently got 600s instead of
@@ -210,10 +218,13 @@ DEFAULT_AGENT_SPECS: dict[str, dict] = {
         "effort": "high",
         "sandbox": "read-only",
     },
+    # Reviewers cap at the `default` rung: the orchestrator picks a depth per review from
+    # the size of the change, and this is the ceiling it clamps to. The producer roles
+    # stay at "high" — a producer doing the work is not the cost that was being capped.
     "investigation_review": {
         "vendor": "codex",
         "model": "gpt-5.6-sol",
-        "effort": "xhigh",
+        "effort": None,
         "sandbox": "read-only",
     },
     "implement": {
@@ -221,11 +232,14 @@ DEFAULT_AGENT_SPECS: dict[str, dict] = {
         "effort": "high",
         "sandbox": "workspace-write",
     },
+    # workspace-write, not read-only: the reviewer writes its half of the notes channel
+    # at local/dev_notes.md. A prompt, not a sandbox, is what keeps it off the code —
+    # an accepted risk, recorded in the notes-channel spec.
     "code_review": {
         "vendor": "codex",
         "model": "gpt-5.6-sol",
-        "effort": "xhigh",
-        "sandbox": "read-only",
+        "effort": None,
+        "sandbox": "workspace-write",
     },
 }
 

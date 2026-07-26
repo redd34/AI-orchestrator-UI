@@ -28,13 +28,27 @@ from orchestra.schemas import AgentSpec, PromptBundle, RunnerResult, Vendor
 
 # Fallback timeouts by reasoning effort, used when a spec does not set one.
 # Sourced from the Codex CLI guidance; the other vendors are comparable.
-EFFORT_TIMEOUTS: dict[str, int] = {
+EFFORT_TIMEOUTS: dict[str | None, int] = {
     "low": 150,
     "medium": 300,
     "high": 600,
     "xhigh": 1200,
     "max": 1800,
+    # `None` is the `default` rung, not a missing value: no level is passed and the
+    # vendor decides how long to think, so its duration is unknowable in advance. It
+    # gets what xhigh had. This entry is the whole point — without it `.get(None, 600)`
+    # would hand the top rung the shortest-but-one allowance, which is precisely the
+    # failure recorded above `timeout_s` in schemas.py.
+    None: 1200,
 }
+
+
+def resolve_timeout(spec: AgentSpec) -> int:
+    """Seconds this call gets. An explicit `timeout_s` wins; otherwise the effort table.
+
+    Extracted from `run` so it can be asserted on without spending 1200 seconds proving it.
+    """
+    return spec.timeout_s or EFFORT_TIMEOUTS.get(spec.effort, 600)
 
 
 # How long to wait for the output-reader threads after the agent process is gone.
@@ -163,7 +177,7 @@ class BaseRunner(ABC):
         log_prefix: Path | None = None,
         meta: dict | None = None,
     ) -> RunnerResult:
-        timeout = spec.timeout_s or EFFORT_TIMEOUTS.get(spec.effort, 600)
+        timeout = resolve_timeout(spec)
         started = time.monotonic()
 
         with tempfile.TemporaryDirectory(prefix="orchestra-") as td:

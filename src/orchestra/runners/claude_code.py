@@ -29,8 +29,10 @@ class ClaudeRunner(BaseRunner):
         if spec.model:
             argv += ["--model", spec.model]
         # Codex passes effort through as model_reasoning_effort; without this Claude
-        # would ignore it entirely and any vendor comparison would be unfair.
-        argv += ["--effort", spec.effort]
+        # would ignore it entirely and any vendor comparison would be unfair. None is
+        # the `default` rung — omit the flag and let the CLI use its own level.
+        if spec.effort is not None:
+            argv += ["--effort", spec.effort]
         # Claude has no sandbox flag; permission mode is the closest equivalent.
         # "plan" forbids edits outright, which is what read-only roles need.
         argv += ["--permission-mode", "plan" if spec.sandbox == "read-only" else "acceptEdits"]

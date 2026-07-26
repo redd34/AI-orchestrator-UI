@@ -125,3 +125,12 @@ def test_effort_is_passed_through(tmp_path):
         tmp_path,
     )
     assert argv[argv.index("--effort") + 1] == "xhigh"
+
+
+def test_effort_flag_is_omitted_entirely_at_the_default_rung(tmp_path):
+    """`default` means "pass no level"; an empty --effort value would be a flag error,
+    and any concrete substitute would silently pick a rung nobody asked for."""
+    argv = _argv(
+        AgentSpec(vendor="claude", effort=None), PromptBundle(system="", user="u"), tmp_path
+    )
+    assert "--effort" not in argv
