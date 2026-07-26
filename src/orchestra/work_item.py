@@ -26,6 +26,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 from pydantic import ValidationError
 
+from orchestra.depth import choose_depth
 from orchestra.prompts.loader import render
 from orchestra.runners.base import BaseRunner
 from orchestra.runners.claude_code import ClaudeRunner
@@ -35,6 +36,7 @@ from orchestra.schemas import (
     DEFAULT_MAX_ITERATIONS,
     AgentSpec,
     Artifact,
+    Effort,
     RunnerResult,
     Verdict,
     WorkItemState,
@@ -44,6 +46,8 @@ from orchestra.workspace import (
     Worktree,
     capture_diff,
     commit_worktree,
+    dev_notes_path,
+    ensure_dev_notes,
     ensure_worktree,
     worktree_path,
 )
@@ -62,6 +66,11 @@ def _default_runner_factory(spec: AgentSpec) -> BaseRunner:
         return RUNNERS[spec.vendor]()
     except KeyError:
         raise ValueError(f"no runner for vendor {spec.vendor!r}") from None
+
+
+def _cwd(state: WorkItemState) -> Path:
+    """Where an agent for this item runs. The worktree once setup has been through."""
+    return Path(state.get("worktree_path") or state["target_repo"])
 
 
 def _item_dir(state: WorkItemState) -> Path:
@@ -178,6 +187,11 @@ def _ctx(
             "prior_investigation": (
                 str(d / f"investigation.v{inv_iteration - 1}.md") if inv_iteration > 1 else ""
             ),
+            # The implementer/reviewer channel. Inside the worktree, so the path is
+            # stable across every round of the loop, and git-excluded so it never
+            # reaches a diff. Both loop roles are given it; the file is created by
+            # the orchestrator before the first `implement` call.
+            "dev_notes": str(dev_notes_path(_cwd(state))),
         },
         "prior_verdict": _prior_verdict(state),
     }
@@ -214,21 +228,29 @@ def build_work_item_graph(
         inv_iteration: int,
         impl_iteration: int,
         expect_json: bool = True,
+        spec_patch: dict | None = None,
     ) -> RunnerResult:
-        spec = AgentSpec(**state["agent_specs"][role])
+        # The patch is applied to the staffed spec, not to state: staffing is the
+        # operator's standing decision, and a per-call choice must not overwrite it.
+        spec = AgentSpec(**{**state["agent_specs"][role], **(spec_patch or {})})
+        ctx = _ctx(
+            state,
+            iteration=iteration,
+            out_name=out_name,
+            inv_iteration=inv_iteration,
+            impl_iteration=impl_iteration,
+        )
+        # The effort this call actually runs at, in the words a prompt can use. A role
+        # told to work "at the given level" has to be told the level, and `None` — the
+        # rung where no flag is passed — has no written form of its own.
+        ctx["depth"] = spec.effort or "default"
         bundle = render(
             role,
             spec.vendor,
-            _ctx(
-                state,
-                iteration=iteration,
-                out_name=out_name,
-                inv_iteration=inv_iteration,
-                impl_iteration=impl_iteration,
-            ),
+            ctx,
             override=state.get("prompt_overrides", {}).get(role),
         )
-        cwd = Path(state.get("worktree_path") or state["target_repo"])
+        cwd = _cwd(state)
         log_prefix = _item_dir(state) / "logs" / f"{role}.v{iteration}"
         return factory(spec).run(
             spec,
@@ -376,6 +398,9 @@ def build_work_item_graph(
     def implement(state: WorkItemState, config: RunnableConfig) -> dict:
         it = state.get("implementation_iteration", 0) + 1
         name = f"diff.v{it}.patch"
+        # Before the call, not after: the prompt hands the implementer this path and
+        # tells it to write there, and an agent should not have to create it first.
+        ensure_dev_notes(_cwd(state))
         result = _call(
             state,
             "implement",
@@ -399,6 +424,22 @@ def build_work_item_graph(
         }
         return _persist(state, config, update)
 
+    def _review_depth(state: WorkItemState, iteration: int) -> Effort | None:
+        """How deeply this review thinks: from the size of the change it is reviewing,
+        raised by the implementer's marker, clamped to the staffed effort.
+
+        Both inputs are read from disk rather than state — the diff is the artifact
+        `implement` just wrote, and the notes are whatever the agent left there. Neither
+        belongs in the checkpoint.
+        """
+        diff = _item_dir(state) / f"diff.v{iteration}.patch"
+        notes = dev_notes_path(_cwd(state))
+        return choose_depth(
+            diff.read_text(encoding="utf-8") if diff.exists() else "",
+            notes=notes.read_text(encoding="utf-8") if notes.exists() else "",
+            ceiling=AgentSpec(**state["agent_specs"]["code_review"]).effort,
+        )
+
     def code_review(state: WorkItemState, config: RunnableConfig) -> dict:
         it = state["implementation_iteration"]
         name = f"code_review.v{it}.json"
@@ -409,6 +450,7 @@ def build_work_item_graph(
             out_name=name,
             inv_iteration=state.get("investigation_iteration") or 0,
             impl_iteration=it,
+            spec_patch={"effort": _review_depth(state, it)},
         )
         verdict = _verdict_of(result)
         (_item_dir(state) / name).write_text(json.dumps(verdict, indent=2), encoding="utf-8")

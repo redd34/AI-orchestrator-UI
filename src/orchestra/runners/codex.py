@@ -17,7 +17,10 @@ class CodexRunner(BaseRunner):
         argv = ["codex", "exec", "--skip-git-repo-check"]
         if spec.model:
             argv += ["-m", spec.model]
-        argv += ["--config", f'model_reasoning_effort="{spec.effort}"']
+        # None is the `default` rung: omit the override entirely rather than sending
+        # the string "None", which codex would either reject or coerce into some rung.
+        if spec.effort is not None:
+            argv += ["--config", f'model_reasoning_effort="{spec.effort}"']
         argv += ["--sandbox", spec.sandbox]
         if spec.sandbox == "workspace-write":
             # Deliberately *not* applied to danger-full-access: in codex-cli 0.145.0

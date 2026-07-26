@@ -33,7 +33,15 @@ def user_config_path() -> Path:
 # Only these may be set from a config file. An allow-list rather than a passthrough:
 # a typo'd key should be a loud error, not a setting that silently does nothing.
 _DEFAULT_KEYS = frozenset(
-    {"base_ref", "gates", "max_iterations", "max_parallel", "runs_root", "repo"}
+    {
+        "base_ref",
+        "gates",
+        "max_iterations",
+        "max_parallel",
+        "runs_root",
+        "repo",
+        "skip_investigation",
+    }
 )
 _SERVER_KEYS = frozenset({"host", "port", "runs_root"})
 

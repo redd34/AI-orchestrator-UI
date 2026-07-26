@@ -410,3 +410,42 @@ def test_commit_worktree_commits_everything_and_is_idempotent(repo, tmp_path):
 
     # finalize re-runs on replay, so a second call must be a no-op rather than an error.
     assert commit_worktree(wt, "i-c: do the thing") is False
+
+
+# --- the notes channel -----------------------------------------------------
+
+
+def test_setup_excludes_the_notes_directory_from_git(repo, runs_root):
+    """`local/` is the two agents' private channel. It must never reach a diff or a
+    commit, and the operator's own .gitignore is not ours to edit."""
+    wt = ensure_worktree(repo, "r1", "i1", "main", runs_root)
+    exclude = Path(
+        _run(wt.path, "rev-parse", "--path-format=absolute", "--git-path", "info/exclude").strip()
+    )
+    assert "local/" in exclude.read_text().splitlines()
+
+
+def test_the_notes_file_never_reaches_the_captured_diff(repo, runs_root):
+    """capture_diff stages everything first, so an unexcluded notes file would land in
+    the artifact the reviewer reads — and then in the finalize commit."""
+    wt = ensure_worktree(repo, "r1", "i1", "main", runs_root)
+    (wt.path / "local").mkdir(exist_ok=True)
+    (wt.path / "local" / "dev_notes.md").write_text("# Dev notes\n\nprivate\n")
+    (wt.path / "b.txt").write_text("real work\n")
+
+    diff = capture_diff(wt, "main")
+    assert "b.txt" in diff
+    assert "dev_notes" not in diff
+    # git status is what an operator runs to check the worktree is clean of it.
+    assert "local/" not in _run(wt.path, "status", "--porcelain")
+
+
+def test_the_exclude_entry_is_not_duplicated_on_re_setup(repo, runs_root):
+    """ensure_worktree is called again on every interrupt resume; an append that did not
+    check first would grow the file without bound."""
+    ensure_worktree(repo, "r1", "i1", "main", runs_root)
+    wt = ensure_worktree(repo, "r1", "i1", "main", runs_root)
+    exclude = Path(
+        _run(wt.path, "rev-parse", "--path-format=absolute", "--git-path", "info/exclude").strip()
+    )
+    assert exclude.read_text().splitlines().count("local/") == 1

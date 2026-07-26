@@ -419,6 +419,30 @@ $("#tabs").onclick = (event) => {
 const ROLES_HINT = ["investigate", "investigation_review", "implement", "code_review"];
 const VENDORS = ["claude", "codex", "cursor"];
 
+// What each role is for, in the words of someone deciding what to tell it. The textarea
+// is appended to that role's system prompt, so the placeholder has to make clear which
+// agent is being addressed — "code_review" alone does not.
+const ROLE_BLURB = {
+  investigate: "the agent that reads the codebase and writes the plan",
+  investigation_review: "the agent that judges that plan before any code is written",
+  implement: "the agent that writes the code",
+  code_review: "the agent that judges the diff",
+};
+
+function buildPromptFields() {
+  const box = $("#prompt-fields");
+  box.replaceChildren(...ROLES_HINT.map((role) => {
+    const label = document.createElement("label");
+    label.append(el("span", "role", role));
+    const area = document.createElement("textarea");
+    area.name = `prompt:${role}`;
+    area.rows = 3;
+    area.placeholder = `Extra instructions for ${ROLE_BLURB[role]}.`;
+    label.append(area);
+    return label;
+  }));
+}
+
 function buildStaffing() {
   const box = $("#staffing");
   box.replaceChildren(box.querySelector("legend"));
@@ -444,6 +468,8 @@ function buildStaffing() {
 
 $("#new-run-btn").onclick = () => {
   buildStaffing();
+  buildPromptFields();
+  $("#prompts").open = false;  // the form is dense enough; this is the rare case
   $("#launch-error").textContent = "";
   $("#new-run-dialog").showModal();
 };
@@ -458,17 +484,33 @@ $("#new-run-form").onsubmit = async (event) => {
     const role = key.slice("vendor:".length);
     specs[role] = {
       vendor: value,
-      effort: role.includes("review") ? "xhigh" : "high",
-      sandbox: role === "implement" ? "workspace-write" : "read-only",
+      // null is the `default` rung — no level is passed and the vendor CLI uses its own.
+      // Reviewers cap there; the producers doing the work are not the cost being capped.
+      effort: role.includes("review") ? null : "high",
+      // code_review writes one file, local/dev_notes.md, and its prompt says so.
+      sandbox: role === "implement" || role === "code_review" ? "workspace-write" : "read-only",
       ...(value === "codex" ? { model: "gpt-5.6-sol" } : {}),
     };
+  }
+  // Empty ones are omitted, not sent as "": an untouched textarea must not append a
+  // blank line to a role's system prompt. The server drops blanks too — this is so the
+  // request says what was meant, rather than relying on it.
+  const overrides = {};
+  for (const [key, value] of form) {
+    if (!key.startsWith("prompt:")) continue;
+    const text = String(value).trim();
+    if (text) overrides[key.slice("prompt:".length)] = text;
   }
   const payload = {
     repo: form.get("repo"),
     base_ref: String(form.get("base_ref") || "main"),
     gates: String(form.get("gates") ?? "").split(",").map((s) => s.trim()).filter(Boolean),
     max_iterations: Number(form.get("max_iterations") || 3),
+    skip_investigation: form.get("skip_investigation") === "on",
     agent_specs: specs,
+    // "" is the `default` rung, and null is how that is spelled on the wire.
+    max_review_depth: String(form.get("max_review_depth") || "") || null,
+    ...(Object.keys(overrides).length ? { prompt_overrides: overrides } : {}),
   };
   const body = String(form.get("body") ?? "").trim();
   if (!body) { $("#launch-error").textContent = "give it a goal or at least one item"; return; }
@@ -476,8 +518,11 @@ $("#new-run-form").onsubmit = async (event) => {
     payload.goal = body;
   } else {
     payload.items = body.split("\n").map((s) => s.trim()).filter(Boolean).map((line) => {
-      const skip = /\[skip\]\s*$/i.test(line);
-      return { title: line.replace(/\[skip\]\s*$/i, "").trim(), skip_investigation: skip };
+      const item = { title: line.replace(/\[skip\]\s*$/i, "").trim() };
+      // Only [skip] sets the key. An explicit false here would read as "this item asked
+      // to be investigated" and would override the run-wide checkbox for every line.
+      if (/\[skip\]\s*$/i.test(line)) { item.skip_investigation = true; }
+      return item;
     });
   }
   try {

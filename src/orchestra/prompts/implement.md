@@ -26,6 +26,18 @@ from the item's description and acceptance criteria above, and keep the change m
 Worktree (edit files here): {{ worktree }}
 Iteration: {{ iteration }}
 
+Shared notes with the reviewer: {{ paths.dev_notes }}
+Read it first — the reviewer may have answered something you asked last round. Before you
+finish, append your own entry under a `## implement v{{ iteration }}` heading: what you
+tried and rejected, anything you were unsure of, and the specific things you want looked
+at. Append only; never rewrite or delete what the reviewer wrote. This file is excluded
+from git, so nothing you put there reaches the diff.
+
+If the change deserves more scrutiny than its size suggests — subtle concurrency, a
+security boundary, a migration — say so by putting `<!-- depth: medium -->` on its own
+line in that file. It can raise the review depth the orchestrator picked; it can never
+lower it, so asking for less is not available to you.
+
 {% if prior_verdict %}
 A code reviewer rejected your previous attempt. Fix every blocking item:
 {% for b in prior_verdict.blocking %}- {{ b.what }} ({{ b.where }}): {{ b.why }}

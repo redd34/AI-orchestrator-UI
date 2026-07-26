@@ -926,3 +926,38 @@ def test_a_missing_repo_everywhere_is_a_clear_error(tmp_path, db, items_file, pr
     result = _invoke("run", "--items", str(items_file))
     assert result.exit_code != 0
     assert "--repo" in result.output
+
+
+def test_skip_investigation_sends_items_straight_to_implement(
+    repo, tmp_path, db, stub, items_file
+):
+    # Two responses, not four: if the investigation loop ran, StubRunner would exhaust
+    # and raise rather than let the assertion below pass quietly.
+    stub.responses.extend([REPORT, APPROVE])
+    _ok(_start(repo, tmp_path, items_file, "--gates", "", "--skip-investigation"))
+    assert len(stub.calls) == 2
+
+
+def test_skip_investigation_can_come_from_the_config_file(
+    repo, tmp_path, db, stub, items_file
+):
+    config = tmp_path / "orchestra.toml"
+    config.write_text("[defaults]\nskip_investigation = true\n", encoding="utf-8")
+    stub.responses.extend([REPORT, APPROVE])
+    _ok(_start(repo, tmp_path, items_file, "--gates", "", "--config", str(config)))
+    assert len(stub.calls) == 2
+
+
+def test_no_skip_investigation_flag_overrides_a_config_that_enables_it(
+    repo, tmp_path, db, stub, items_file
+):
+    config = tmp_path / "orchestra.toml"
+    config.write_text("[defaults]\nskip_investigation = true\n", encoding="utf-8")
+    stub.responses.extend(ROUND)
+    _ok(
+        _start(
+            repo, tmp_path, items_file, "--gates", "",
+            "--config", str(config), "--no-skip-investigation",
+        )
+    )
+    assert len(stub.calls) == 4

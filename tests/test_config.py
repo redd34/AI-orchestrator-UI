@@ -100,3 +100,8 @@ def test_pick_treats_a_falsy_flag_as_given():
     """`--gates ''` means "no gates" and must not fall through to the config."""
     config = {"defaults": {"gates": ["investigation"]}}
     assert pick(config, "defaults", "gates", [], ["final"]) == []
+
+
+def test_defaults_accepts_skip_investigation(tmp_path, home):
+    (tmp_path / "orchestra.toml").write_text("[defaults]\nskip_investigation = true\n")
+    assert load_config(start=tmp_path)["defaults"]["skip_investigation"] is True

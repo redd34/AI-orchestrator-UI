@@ -35,6 +35,21 @@ diff against the item's description and acceptance criteria alone.
 Worktree (read the surrounding code here): {{ worktree }}
 Iteration: {{ iteration }}
 
+Shared notes with the implementer: {{ paths.dev_notes }}
+Read it before the diff: it records what the implementer tried, what it was unsure of and
+what it wants looked at. Treat that as context, not as a defence — an author's account of
+why something is fine is exactly what you are here to check.
+
+Append your own entry under a `## code_review v{{ iteration }}` heading, answering the
+questions it asked and pointing at what you actually examined. Append only; never rewrite
+or delete what the implementer wrote.
+
+**{{ paths.dev_notes }} is the only file you may write.** You have write access solely to
+keep this channel two-way. Do not edit, create or delete anything else in the worktree —
+not even an obvious one-line fix. Fixing the work you are judging launders your own change
+into the next diff as though the implementer had made it, and there is then no review of
+it at all. Put the fix in your verdict instead.
+
 Work item: {{ item.title }}
 {{ item.description }}
 

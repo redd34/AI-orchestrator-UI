@@ -2,7 +2,13 @@ import json
 
 import pytest
 
-from orchestra.runners.base import BaseRunner, RunnerError, StubRunner, extract_json
+from orchestra.runners.base import (
+    BaseRunner,
+    RunnerError,
+    StubRunner,
+    extract_json,
+    resolve_timeout,
+)
 from orchestra.schemas import AgentSpec, PromptBundle, Verdict
 
 
@@ -178,3 +184,23 @@ def test_stub_runner_scripts_failures():
     assert not result.ok
     assert result.error == "killed by user"
     assert stub.call_count == 1
+
+
+# --- timeout resolution ----------------------------------------------------
+
+
+def test_effort_table_backs_each_rung():
+    for effort, expected in [("low", 150), ("medium", 300), ("high", 600), ("xhigh", 1200)]:
+        assert resolve_timeout(AgentSpec(vendor="stub", effort=effort)) == expected
+
+
+def test_an_explicit_timeout_still_wins_over_the_effort_table():
+    assert resolve_timeout(AgentSpec(vendor="stub", effort="low", timeout_s=42)) == 42
+
+
+def test_the_default_rung_gets_the_longest_allowance_not_the_600s_fallback():
+    """The `default` rung passes no level at all, so its duration is unknowable in
+    advance — it gets what xhigh had. Falling through to the 600s `.get` default is the
+    exact failure recorded above `timeout_s` in schemas.py: a reviewer killed mid-review,
+    costing a whole loop iteration."""
+    assert resolve_timeout(AgentSpec(vendor="stub", effort=None)) == 1200

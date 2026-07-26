@@ -53,7 +53,16 @@ body { background: var(--bg); color: var(--fg); font: 14px/1.45 ui-monospace, "S
 }
 #pending-box button:hover { border-color: var(--accent); }
 #pending-box button:disabled { opacity: .4; cursor: default; }
-dialog { background: var(--panel); color: var(--fg); border: 1px solid var(--line); border-radius: 10px; padding: 20px; width: 520px; }
+dialog {
+  background: var(--panel); color: var(--fg); border: 1px solid var(--line);
+  border-radius: 10px; padding: 20px; width: 520px; max-width: calc(100vw - 32px);
+  /* margin, because the `* { margin: 0 }` reset above beats the UA's `margin: auto` and
+     leaves a modal pinned to the top-left instead of centred. */
+  margin: auto;
+  /* The form is long enough to run off a laptop screen, and a modal that overflows the
+     viewport simply loses its buttons: scroll inside the box instead. */
+  max-height: calc(100vh - 48px); overflow-y: auto;
+}
 dialog::backdrop { background: rgb(0 0 0 / .6); }
 dialog label { display: block; margin: 10px 0; color: var(--dim); }
 dialog input, dialog textarea, dialog select {
@@ -65,3 +74,34 @@ dialog fieldset label { display: flex; gap: 8px; align-items: center; margin: 6p
 dialog fieldset select { width: auto; flex: 1; }
 dialog menu { display: flex; justify-content: flex-end; gap: 8px; padding: 0; margin-top: 14px; }
 #launch-error { color: var(--bad); min-height: 18px; }
+dialog label.check { display: flex; gap: 8px; align-items: center; }
+dialog label.check input { width: auto; margin: 0; flex: none; }
+
+/* A quiet second line under a control: what the setting means, not what it is called. */
+dialog .hint { display: block; margin-top: 4px; color: var(--dim); opacity: .8; font-size: 11px; }
+
+/* Prompts: collapsed by default. Per-role overrides are the rare case, and the form is
+   already dense — open it and it grows by four textareas. */
+#prompts { border: 1px solid var(--line); border-radius: 6px; margin: 10px 0; }
+#prompts > summary {
+  padding: 8px 10px; color: var(--dim); cursor: pointer; list-style: none;
+  display: flex; align-items: baseline; gap: 8px; border-radius: 6px;
+}
+#prompts > summary::-webkit-details-marker { display: none; }
+#prompts > summary::before { content: "▸"; color: var(--accent); font-size: 11px; }
+#prompts[open] > summary::before { content: "▾"; }
+#prompts[open] > summary { border-bottom: 1px solid var(--line); border-radius: 6px 6px 0 0; }
+#prompts > summary:hover { color: var(--fg); }
+#prompts > summary small { opacity: .7; }
+#prompt-fields { padding: 4px 10px 10px; }
+#prompt-fields label { margin: 10px 0 0; }
+#prompt-fields .role { color: var(--accent); opacity: .85; }
+#prompt-fields textarea { resize: vertical; }
+#prompt-fields textarea::placeholder { color: var(--dim); opacity: .55; }
+
+/* Keyboard focus has to be visible on every control in here, including the disclosure
+   summary, which is focusable and by default shows nothing at all. */
+dialog input:focus-visible, dialog textarea:focus-visible, dialog select:focus-visible,
+dialog button:focus-visible, #prompts > summary:focus-visible {
+  outline: 2px solid var(--accent); outline-offset: 1px; border-color: transparent;
+}

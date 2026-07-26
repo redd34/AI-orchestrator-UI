@@ -88,3 +88,10 @@ def test_argv_contains_no_shell_redirection(tmp_path):
         assert "2>/dev/null" not in token
         assert "</dev/null" not in token
         assert ">" not in token
+
+
+def test_reasoning_effort_config_is_omitted_entirely_at_the_default_rung(tmp_path):
+    """`default` means "pass no level" — not `model_reasoning_effort="None"`, which
+    codex would either reject or coerce into a rung nobody asked for."""
+    argv = _argv(AgentSpec(vendor="codex", effort=None), PromptBundle(system="", user=""), tmp_path)
+    assert not any("model_reasoning_effort" in arg for arg in argv)
