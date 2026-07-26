@@ -364,7 +364,12 @@ def test_launch_writes_agent_specs_for_the_cli(client, monkeypatch):
     client.post("/api/runs", json={"repo": "/tmp/x", "goal": "g", "agent_specs": specs})
     (argv,) = spawned
     written = json.loads(Path(argv[argv.index("--agent-specs") + 1]).read_text())
-    assert written == specs
+    assert written["investigate"] == specs["investigate"]
+    # `code_review` always carries the depth ceiling, complete enough to stand on its
+    # own — the CLI replaces a role's dict wholesale, so a partial entry would drop the
+    # reviewer's vendor. See test_the_depth_ceiling_caps_the_staffed_code_review_effort.
+    assert set(written) == {"investigate", "code_review"}
+    assert written["code_review"]["vendor"]
 
 
 def test_launch_rejects_an_unusable_agent_spec(client, monkeypatch):
@@ -620,3 +625,110 @@ def test_launch_omits_the_flag_when_it_was_not_asked_for(client, monkeypatch):
     client.post("/api/runs", json={"repo": "/tmp/x", "goal": "do it"})
     (argv,) = spawned
     assert "--skip-investigation" not in argv
+
+
+# ---------------------------------------------------------------------------
+# per-role prompts and the depth ceiling
+# ---------------------------------------------------------------------------
+
+
+def _launch(client, monkeypatch, **body):
+    import orchestra.server as server
+
+    spawned: list[list[str]] = []
+    monkeypatch.setattr(server, "SPAWN", lambda argv: spawned.append(argv) or 1)
+    response = client.post("/api/runs", json={"repo": "/tmp/x", "goal": "g", **body})
+    return response, spawned
+
+
+def test_prompt_overrides_reach_the_cli_as_a_file(client, monkeypatch):
+    overrides = {"implement": "prefer stdlib", "code_review": "check the error paths"}
+    _, spawned = _launch(client, monkeypatch, prompt_overrides=overrides)
+    (argv,) = spawned
+    written = json.loads(Path(argv[argv.index("--prompt-overrides") + 1]).read_text())
+    assert written == overrides
+
+
+def test_an_empty_override_is_dropped_rather_than_sent_as_a_blank(client, monkeypatch):
+    """An untouched textarea must not append a blank line to a role's system prompt."""
+    _, spawned = _launch(
+        client, monkeypatch, prompt_overrides={"implement": "keep me", "code_review": "   "}
+    )
+    (argv,) = spawned
+    written = json.loads(Path(argv[argv.index("--prompt-overrides") + 1]).read_text())
+    assert written == {"implement": "keep me"}
+
+
+def test_overrides_that_are_all_empty_pass_no_flag_at_all(client, monkeypatch):
+    _, spawned = _launch(client, monkeypatch, prompt_overrides={"implement": "", "investigate": ""})
+    (argv,) = spawned
+    assert "--prompt-overrides" not in argv
+
+
+def test_no_overrides_means_no_flag(client, monkeypatch):
+    _, spawned = _launch(client, monkeypatch)
+    (argv,) = spawned
+    assert "--prompt-overrides" not in argv
+
+
+def test_the_depth_ceiling_caps_the_staffed_code_review_effort(client, monkeypatch):
+    """The ceiling *is* the reviewer's staffed effort — the orchestrator clamps the depth
+    it picks to it — so it travels in the agent-specs file, not a knob of its own."""
+    _, spawned = _launch(
+        client,
+        monkeypatch,
+        max_review_depth="medium",
+        agent_specs={"code_review": {"vendor": "codex"}},
+    )
+    (argv,) = spawned
+    written = json.loads(Path(argv[argv.index("--agent-specs") + 1]).read_text())
+    assert written["code_review"]["effort"] == "medium"
+    assert written["code_review"]["vendor"] == "codex"
+
+
+def test_the_default_ceiling_is_the_default_rung(client, monkeypatch):
+    _, spawned = _launch(client, monkeypatch, agent_specs={"code_review": {"vendor": "codex"}})
+    (argv,) = spawned
+    written = json.loads(Path(argv[argv.index("--agent-specs") + 1]).read_text())
+    assert written["code_review"]["effort"] is None
+
+
+def test_a_depth_ceiling_alone_still_reaches_the_cli(client, monkeypatch):
+    """No staffing form filled in, just a ceiling: it must not be silently dropped."""
+    _, spawned = _launch(client, monkeypatch, max_review_depth="low")
+    (argv,) = spawned
+    written = json.loads(Path(argv[argv.index("--agent-specs") + 1]).read_text())
+    assert written["code_review"]["effort"] == "low"
+
+
+def test_the_ceiling_refuses_a_rung_off_the_ladder(client, monkeypatch):
+    """low/medium/default only. `xhigh` is not a depth this feature may express."""
+    response, _ = _launch(client, monkeypatch, max_review_depth="xhigh")
+    assert response.status_code == 422
+
+
+def test_a_nested_prompt_override_is_refused_at_the_form(client, monkeypatch):
+    """The loader concatenates this into a system prompt, so a non-string would reach an
+    agent as a Python repr rather than fail."""
+    response, _ = _launch(client, monkeypatch, prompt_overrides={"implement": {"a": 1}})
+    assert response.status_code == 422
+
+
+def test_the_ceiling_does_not_leak_the_default_model_onto_another_vendor(client, monkeypatch):
+    """Merging the ceiling over DEFAULT_AGENT_SPECS handed a claude reviewer codex's
+    `gpt-5.6-sol`, because the form sends no model for claude and the default's survived."""
+    _, spawned = _launch(
+        client,
+        monkeypatch,
+        max_review_depth="low",
+        agent_specs={
+            "code_review": {"vendor": "claude", "effort": None, "sandbox": "workspace-write"}
+        },
+    )
+    (argv,) = spawned
+    written = json.loads(Path(argv[argv.index("--agent-specs") + 1]).read_text())
+    assert written["code_review"] == {
+        "vendor": "claude",
+        "effort": "low",
+        "sandbox": "workspace-write",
+    }

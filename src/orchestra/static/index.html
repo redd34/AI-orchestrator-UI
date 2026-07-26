@@ -51,7 +51,19 @@
         <label class="check"><input name="skip_investigation" type="checkbox">
           Skip investigation — every item goes straight to implement</label>
         <label>Max iterations <input name="max_iterations" type="number" value="3" min="1"></label>
+        <label>Max review depth
+          <select name="max_review_depth">
+            <option value="">default — the vendor decides</option>
+            <option value="medium">medium</option>
+            <option value="low">low — cheapest</option>
+          </select>
+          <small class="hint">A ceiling. Each review is set from the size of its diff, never above this.</small>
+        </label>
         <fieldset id="staffing"><legend>Staffing (vendor per role)</legend></fieldset>
+        <details id="prompts">
+          <summary>Prompts <small>optional — appended per role</small></summary>
+          <div id="prompt-fields"></div>
+        </details>
         <p id="launch-error"></p>
         <menu>
           <button value="cancel" type="submit">cancel</button>

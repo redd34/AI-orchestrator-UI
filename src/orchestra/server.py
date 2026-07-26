@@ -21,7 +21,7 @@ import subprocess
 import threading
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import anyio
 from fastapi import FastAPI, HTTPException, Request, Response
@@ -32,7 +32,7 @@ from pydantic import BaseModel, field_validator, model_validator
 
 from orchestra.cli import DECISIONS, pid_alive
 from orchestra.graph import build_run_graph, latest_results
-from orchestra.schemas import AgentSpec
+from orchestra.schemas import DEFAULT_AGENT_SPECS, AgentSpec
 from orchestra.store import DEFAULT_DB, Store
 
 _META_NAME = re.compile(r"^(?P<role>.+)\.v(?P<iteration>\d+)\.meta\.json$")
@@ -100,12 +100,33 @@ class LaunchRequest(BaseModel):
     max_iterations: int = 3
     skip_investigation: bool = False
     agent_specs: dict[str, dict] | None = None
+    # Appended to a role's system prompt by the loader. Flat role -> text; the CLI
+    # rejects anything else, and so does `_overrides_are_flat_text` below, because a
+    # nested object would reach an agent as a Python repr rather than fail.
+    prompt_overrides: dict[str, str] | None = None
+    # The deepest a code_review may go. It *is* the reviewer's staffed effort — the
+    # orchestrator clamps the depth it picks per change to it — so it is folded into
+    # agent_specs on the way out rather than carried as a knob of its own. None is the
+    # `default` rung: no level is passed and the vendor CLI uses its own.
+    max_review_depth: Literal["low", "medium"] | None = None
 
     @model_validator(mode="after")
     def _goal_xor_items(self) -> LaunchRequest:
         if bool(self.goal) == bool(self.items):
             raise ValueError("provide exactly one of goal or items")
         return self
+
+    @field_validator("prompt_overrides")
+    @classmethod
+    def _overrides_are_flat_text(cls, value: dict[str, str] | None) -> dict[str, str] | None:
+        """Drop the blanks here, not in the browser.
+
+        An untouched textarea posts an empty string, and the loader would append it to
+        that role's system prompt as a stray blank line. Returning None for an
+        all-empty dict is what lets `launch` skip the flag entirely.
+        """
+        trimmed = {role: text.strip() for role, text in (value or {}).items() if text.strip()}
+        return trimmed or None
 
     @field_validator("agent_specs")
     @classmethod
@@ -465,10 +486,29 @@ def create_app(runs_root: Path, db_path: Path | None = None) -> FastAPI:
             items_file = run_dir / "items.json"
             items_file.write_text(json.dumps(request.items, indent=2), encoding="utf-8")
             argv += ["--items", str(items_file)]
-        if request.agent_specs is not None:
+        # The ceiling is the reviewer's staffed effort, so it belongs in the same file
+        # the form's staffing choices go in. Written even when nothing was staffed: the
+        # CLI merges this over DEFAULT_AGENT_SPECS, so a partial role entry is enough.
+        # The CLI replaces a role's dict wholesale, so this entry has to be complete on
+        # its own — a bare `{"effort": …}` would drop the reviewer's vendor and fail
+        # validation before the run starts. It is the caller's entry when there is one
+        # and the shipped default otherwise, never the two merged: merging left the
+        # default's `gpt-5.6-sol` on a reviewer the form had staffed to claude.
+        specs = dict(request.agent_specs or {})
+        specs["code_review"] = {
+            **specs.get("code_review", DEFAULT_AGENT_SPECS["code_review"]),
+            "effort": request.max_review_depth,
+        }
+        if request.agent_specs is not None or request.max_review_depth is not None:
             specs_file = run_dir / "agent_specs.json"
-            specs_file.write_text(json.dumps(request.agent_specs, indent=2), encoding="utf-8")
+            specs_file.write_text(json.dumps(specs, indent=2), encoding="utf-8")
             argv += ["--agent-specs", str(specs_file)]
+        if request.prompt_overrides:
+            overrides_file = run_dir / "prompt_overrides.json"
+            overrides_file.write_text(
+                json.dumps(request.prompt_overrides, indent=2), encoding="utf-8"
+            )
+            argv += ["--prompt-overrides", str(overrides_file)]
         _spawn_detached(argv, run_dir / "launch.log")
         return {"run_id": run_id}
 
