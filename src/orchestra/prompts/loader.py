@@ -84,6 +84,12 @@ If you could not finish, still print the report, and state plainly what is missi
 
 _REVIEW_ROLES = frozenset({"investigation_review", "code_review"})
 
+# A stage's `instruction` — the part of the job this particular agent is being asked for.
+# It goes in the *user* message rather than the system one, immediately before the output
+# contract, because that is the last thing an agent reads before it starts and the one
+# place a specific ask cannot get buried under two screens of house rules.
+INSTRUCTION_HEADING = "## What this stage is asking you for"
+
 
 def resolve_prompt_file(role: str, vendor: str) -> Path:
     """Prefer `<role>.<vendor>.md` when it exists, else `<role>.md`.
@@ -116,12 +122,26 @@ def resolve_base_file() -> Path:
     return PROMPTS_DIR / BASE_FILE
 
 
-def render(role: str, vendor: str, ctx: dict, override: str | None = None) -> PromptBundle:
+def render(
+    role: str,
+    vendor: str,
+    ctx: dict,
+    override: str | None = None,
+    *,
+    instruction: str | None = None,
+    reviewer: bool | None = None,
+) -> PromptBundle:
     """Compose the prompt for `role` as executed by `vendor`.
 
     System = base house rules, then the role's system section, then `override` (the
-    per-run `prompt_overrides[role]` from graph state). User = the role's task section
-    with the output contract appended.
+    per-run `prompt_overrides[role]` from graph state). User = the role's task section,
+    then `instruction` (the stage's specific ask), then the output contract.
+
+    `reviewer` decides which contract is appended. It defaults to "is this one of the two
+    review roles", which is how the four packaged roles have always behaved — but a
+    pipeline stage answers it from its own `reviews` field, so a role named
+    `security_review` gets the `Verdict` contract without this module keeping a list of
+    every role anybody might invent.
     """
     base_system, _ = _split_sections(_read(resolve_base_file()))
     role_system, role_task = _split_sections(_read(resolve_prompt_file(role, vendor)))
@@ -130,8 +150,14 @@ def render(role: str, vendor: str, ctx: dict, override: str | None = None) -> Pr
     if override:
         system_parts.append(override.strip())
 
-    contract = VERDICT_CONTRACT if role in _REVIEW_ROLES else REPORT_CONTRACT
-    user = _tpl(role_task, ctx).strip() + "\n" + contract
+    is_review = role in _REVIEW_ROLES if reviewer is None else reviewer
+    contract = VERDICT_CONTRACT if is_review else REPORT_CONTRACT
+    parts = [_tpl(role_task, ctx).strip()]
+    if instruction and instruction.strip():
+        # Templated like everything else, so an instruction can name {{ paths.out }} or
+        # {{ item.title }} rather than repeating them by hand.
+        parts.append(f"{INSTRUCTION_HEADING}\n\n{_tpl(instruction.strip(), ctx)}")
+    user = "\n\n".join(parts) + "\n" + contract
 
     return PromptBundle(
         system="\n\n".join(part for part in system_parts if part),

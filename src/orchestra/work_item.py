@@ -1,4 +1,21 @@
-"""The work-item child graph: investigate ⇄ review, then implement ⇄ review.
+"""The work-item child graph: one generic stage executor, driven by a pipeline.
+
+There is exactly one node that calls an agent. Which agent, on which prompt, asked for
+what, and where the item goes next are all read out of `state["pipeline"]` — an ordered
+list of `Stage`s (see `pipeline.py`) — rather than compiled into the topology. That is
+what lets a run drive one item through `investigate ⇄ review, implement ⇄ review` and the
+next through `implement → security_review → code_review` without a second graph, and it
+is why `pipeline.py` holds the routing rules: they are decisions about a list, not about
+LangGraph.
+
+```
+setup_worktree ──► run_stage ◄──────────────┐
+                    │  │  │  │              │
+                    │  │  │  └─► gate ⏸ ────┤
+                    │  │  └────► exhausted ⏸┤
+                    │  └───────► killed ⏸ ──┘
+                    └──► finalize ──► END
+```
 
 Three properties keep this graph honest when it is interrupted and resumed, and every one
 of them is a rule from the design spec §7 rather than a preference:
@@ -7,10 +24,15 @@ of them is a rule from the design spec §7 rather than a preference:
   re-runs the node from the top.
 - Every node is safe to re-run. `setup_worktree` in particular seeds state only where it
   is missing: the parent graph re-invokes a paused child thread with the item's *initial*
-  input, which restarts this graph from START, so a setup node that reset the iteration
-  counters would silently replay the whole investigation.
+  input, which restarts this graph from START, so a setup node that reset the cursor
+  would silently replay the whole pipeline.
 - Nodes that route with `Command(goto=…)` have no static edge out of them, or both
   destinations would run.
+
+A fourth is new here. **Routers cannot write state**, so every node computes where it is
+going, stores it in `next_node` (and `cursor`), and the router just reads it back. Re-entry
+after a replay is then the same lookup rather than a reconstruction of which loop the item
+was in — which is what the old `after_setup` had to do, and got wrong twice.
 """
 
 from __future__ import annotations
@@ -26,6 +48,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 from pydantic import ValidationError
 
+from orchestra import pipeline as pipe
 from orchestra.prompts.loader import render
 from orchestra.runners.base import BaseRunner
 from orchestra.runners.claude_code import ClaudeRunner
@@ -36,6 +59,7 @@ from orchestra.schemas import (
     AgentSpec,
     Artifact,
     RunnerResult,
+    Stage,
     Verdict,
     WorkItemState,
 )
@@ -56,6 +80,8 @@ RUNNERS: dict[str, type[BaseRunner]] = {
     "cursor": CursorRunner,
 }
 
+_STATUS_OF_PHASE = {"investigation": "investigating", "implementation": "implementing"}
+
 
 def _default_runner_factory(spec: AgentSpec) -> BaseRunner:
     try:
@@ -70,7 +96,24 @@ def _item_dir(state: WorkItemState) -> Path:
     return worktree_path(Path(state["runs_root"]), state["run_id"], state["item"]["item_id"]).parent
 
 
-def _consume_control(state: WorkItemState, role: str, iteration: int) -> bool:
+def _stages(state: WorkItemState) -> list[Stage]:
+    """This item's pipeline. Resolved by the parent; rebuilt here only as a fallback.
+
+    A thread checkpointed before pipelines existed has no `pipeline` key, and its state
+    still says exactly what it was doing — `agent_specs` and the item's
+    `skip_investigation`. Rebuilding the default from those is what lets such a run
+    resume instead of failing at the first node.
+    """
+    raw = state.get("pipeline")
+    if not raw:
+        raw = pipe.default_pipeline(
+            state.get("agent_specs"),
+            skip_investigation=bool(state["item"].get("skip_investigation")),
+        )
+    return pipe.parse(raw)
+
+
+def _consume_control(state: WorkItemState, stage: Stage, iteration: int) -> bool:
     """True if a kill marker aimed at *this* invocation was present, removing it.
 
     Call this only once a call has already failed. Consuming it here is what makes a
@@ -78,10 +121,12 @@ def _consume_control(state: WorkItemState, role: str, iteration: int) -> bool:
     a normal loop iteration; consuming it on a *successful* call would let a marker
     written mid-run evaporate against the wrong stage.
 
-    The role/iteration check is what stops an *orphaned* marker — one whose agent
-    finished before the signal landed — from lying in wait and dressing up some later,
-    unrelated timeout as a deliberate kill. A marker naming a different invocation is
-    stale by definition, so it is removed and ignored.
+    The scope check is what stops an *orphaned* marker — one whose agent finished before
+    the signal landed — from lying in wait and dressing up some later, unrelated timeout
+    as a deliberate kill. A marker naming a different invocation is stale by definition,
+    so it is removed and ignored. It is matched on `stage` when it carries one, because a
+    pipeline may run the same role twice and `role` stopped being unique then; `role` is
+    still honoured for markers written by hand or by an older server.
     """
     marker = _item_dir(state) / "control.json"
     if not marker.exists():
@@ -93,17 +138,21 @@ def _consume_control(state: WorkItemState, role: str, iteration: int) -> bool:
     marker.unlink(missing_ok=True)
     if not isinstance(payload, dict):
         return False
-    # An unscoped marker (hand-written, or from an older server) still counts: only a
-    # marker that names a *different* invocation is rejected.
-    aimed_role = payload.get("role")
-    aimed_iteration = payload.get("iteration")
-    if aimed_role is not None and aimed_role != role:
+    aimed_stage = payload.get("stage")
+    if aimed_stage is not None:
+        if aimed_stage != stage.id:
+            return False
+    elif (aimed_role := payload.get("role")) is not None and aimed_role != stage.role:
         return False
+    aimed_iteration = payload.get("iteration")
     return not (aimed_iteration is not None and int(aimed_iteration) != int(iteration))
 
 
-def _max_iterations(state: WorkItemState) -> int:
-    return state.get("max_iterations") or DEFAULT_MAX_ITERATIONS
+def _limit(state: WorkItemState, stage: Stage) -> int:
+    """How many rounds this stage's loop gets, including any `more` a human granted."""
+    granted = (state.get("extra_iterations") or {}).get(pipe.counter_key(stage), 0)
+    base = pipe.max_iterations_for(stage, state.get("max_iterations") or DEFAULT_MAX_ITERATIONS)
+    return base + int(granted)
 
 
 def _reject(rationale: str, why: str) -> dict:
@@ -126,15 +175,6 @@ def _verdict_of(result: RunnerResult) -> dict:
         return _reject("reviewer returned an unusable verdict", str(exc))
 
 
-def _review_status(state: WorkItemState, gate: str, iteration: int, verdict: dict, ongoing: str):
-    """The item status a reviewer's verdict implies, so the registry mirrors the graph."""
-    if Verdict(**verdict).advances:
-        return "awaiting_gate" if gate in state.get("gates", []) else ongoing
-    if iteration >= _max_iterations(state):
-        return "blocked"
-    return ongoing
-
-
 def _prior_verdict(state: WorkItemState) -> dict | None:
     """The rejection the next agent must answer, or None.
 
@@ -149,35 +189,65 @@ def _prior_verdict(state: WorkItemState) -> dict | None:
     return None if verdict.advances else verdict.model_dump()
 
 
+def _newest_by_stage(state: WorkItemState) -> dict[str, str]:
+    """The newest artifact each stage has produced, keyed by stage id.
+
+    Read off the recorded `artifacts` rather than recomputed from the counters, because
+    the artifact list is the only thing that knows what actually reached disk. Later
+    entries overwrite earlier ones, and the list is append-ordered, so the last write
+    per stage wins.
+    """
+    newest: dict[str, str] = {}
+    for artifact in state.get("artifacts") or []:
+        key = artifact.get("stage") or artifact.get("role")
+        if key and artifact.get("kind") != "diff":
+            newest[str(key)] = str(artifact.get("path") or "")
+    return newest
+
+
+def _newest_diff(state: WorkItemState) -> str:
+    for artifact in reversed(state.get("artifacts") or []):
+        if artifact.get("kind") == "diff":
+            return str(artifact.get("path") or "")
+    return ""
+
+
 def _ctx(
     state: WorkItemState,
-    *,
+    stages: list[Stage],
+    stage: Stage,
     iteration: int,
-    out_name: str,
-    inv_iteration: int,
-    impl_iteration: int,
 ) -> dict[str, Any]:
     """Prompt context. `render` uses StrictUndefined, so every key here is required.
 
-    `inv_iteration` and `impl_iteration` are tracked separately on purpose: the
-    implementer must be pointed at the investigation that was *approved*, which is not
-    the same version number as the implementation round it is working on.
+    `paths.investigation` and `paths.diff` are named rather than positional on purpose:
+    the packaged prompts ask for "the plan" and "the change under review", and in a
+    custom pipeline those are whichever stages produced them, not fixed file names.
+    `paths.inputs` is the general form — every stage's newest artifact, by stage id — so
+    a hand-written prompt can name any upstream stage it likes.
     """
-    d = _item_dir(state)
+    directory = _item_dir(state)
+    newest = _newest_by_stage(state)
+    plan = next(
+        (newest[s.id] for s in reversed(stages) if s.role == "investigate" and s.id in newest),
+        "",
+    )
+    prior = directory / pipe.artifact_name(stage, iteration - 1) if iteration > 1 else None
     return {
         "item": state["item"],
         "repo": state["target_repo"],
         "worktree": state.get("worktree_path", ""),
         "iteration": iteration,
+        "stage": stage.model_dump(),
         "paths": {
-            "investigation": str(d / f"investigation.v{inv_iteration}.md"),
-            "diff": str(d / f"diff.v{impl_iteration}.patch"),
-            "out": str(d / out_name),
-            # The previous round's report, so a rejected investigator revises instead of
-            # re-reading the whole repository cold. Empty on the first round.
-            "prior_investigation": (
-                str(d / f"investigation.v{inv_iteration - 1}.md") if inv_iteration > 1 else ""
-            ),
+            "out": str(directory / pipe.artifact_name(stage, iteration)),
+            # This stage's own previous output, so a rejected agent revises instead of
+            # re-deriving everything cold. Empty on the first round.
+            "prior": str(prior) if prior else "",
+            "prior_investigation": str(prior) if prior else "",
+            "investigation": plan,
+            "diff": _newest_diff(state),
+            "inputs": newest,
         },
         "prior_verdict": _prior_verdict(state),
     }
@@ -207,38 +277,31 @@ def build_work_item_graph(
 
     def _call(
         state: WorkItemState,
-        role: str,
-        *,
+        stages: list[Stage],
+        stage: Stage,
         iteration: int,
-        out_name: str,
-        inv_iteration: int,
-        impl_iteration: int,
-        expect_json: bool = True,
     ) -> RunnerResult:
-        spec = AgentSpec(**state["agent_specs"][role])
+        spec = stage.agent
         bundle = render(
-            role,
+            stage.role,
             spec.vendor,
-            _ctx(
-                state,
-                iteration=iteration,
-                out_name=out_name,
-                inv_iteration=inv_iteration,
-                impl_iteration=impl_iteration,
-            ),
-            override=state.get("prompt_overrides", {}).get(role),
+            _ctx(state, stages, stage, iteration),
+            override=state.get("prompt_overrides", {}).get(stage.role),
+            instruction=stage.instruction,
+            reviewer=stage.is_review,
         )
         cwd = Path(state.get("worktree_path") or state["target_repo"])
-        log_prefix = _item_dir(state) / "logs" / f"{role}.v{iteration}"
         return factory(spec).run(
             spec,
             bundle,
             cwd,
-            expect_json=expect_json,
-            log_prefix=log_prefix,
+            expect_json=stage.is_review,
+            log_prefix=_item_dir(state) / "logs" / pipe.log_prefix(stage, iteration),
             meta={
-                "role": role,
+                "stage": stage.id,
+                "role": stage.role,
                 "iteration": iteration,
+                "reviews": stage.reviews,
                 "vendor": spec.vendor,
                 "model": spec.model,
                 "effort": spec.effort,
@@ -279,6 +342,8 @@ def build_work_item_graph(
             description=item.get("description"),
             status=merged.get("status"),
             phase=phase,
+            stage=merged.get("stage_id"),
+            pipeline=merged.get("pipeline"),
             iteration=iteration,
             worktree_path=merged.get("worktree_path"),
             branch=merged.get("branch"),
@@ -287,14 +352,45 @@ def build_work_item_graph(
         )
         return update
 
-    def _artifact(state: WorkItemState, role: str, iteration: int, name: str, kind, ok: bool):
+    def _artifact(state: WorkItemState, stage: Stage, iteration: int, name: str, ok: bool) -> dict:
         return Artifact(
-            role=role,
+            role=stage.role,
+            stage=stage.id,
             iteration=iteration,
             path=str(_item_dir(state) / name),
-            kind=kind,
+            kind=stage.kind,
             ok=ok,
         ).model_dump()
+
+    # ---- routing helpers ------------------------------------------------
+    #
+    # These decide *where the item goes* and are the whole of the graph's control flow.
+    # Each returns the state keys the caller merges into its update.
+
+    def _at(stages: list[Stage], cursor: int) -> dict:
+        """Land on `cursor`, or finish if the pipeline has run out of stages."""
+        if cursor >= len(stages):
+            return {"cursor": len(stages), "next_node": "finalize"}
+        return {"cursor": cursor, "next_node": "run_stage"}
+
+    def _advance(state: WorkItemState, stages: list[Stage], cursor: int) -> dict:
+        """Leave the stage at `cursor`, pausing first if it carries a live gate."""
+        stage = stages[cursor]
+        if stage.gate and stage.gate in (state.get("gates") or []):
+            return {"cursor": cursor, "next_node": "gate_stage"}
+        return _at(stages, cursor + 1)
+
+    def _past_loop(state: WorkItemState, stages: list[Stage], stage: Stage, *, gated: bool) -> dict:
+        """Move past every stage of `stage`'s loop, not merely past `stage` itself.
+
+        Skipping a killed investigator has to clear its reviewer too, or the item lands
+        straight back in the reviewer it was just released from, reviewing an artifact
+        that was never written.
+        """
+        end = pipe.loop_end(stages, pipe.counter_key(stage))
+        if gated:
+            return _advance(state, stages, end - 1)
+        return _at(stages, end)
 
     # ---- nodes ---------------------------------------------------------
 
@@ -302,9 +398,10 @@ def build_work_item_graph(
         """Re-runs whenever a paused thread is re-invoked with its initial input.
 
         `ensure_worktree` is check-before-create, and everything else here is seeded with
-        `state.get(...)` rather than overwritten — resetting the counters or the verdict
+        `state.get(...)` rather than overwritten — resetting the cursor or the counters
         would restart a half-finished item from the top.
         """
+        stages = _stages(state)
         wt = ensure_worktree(
             Path(state["target_repo"]),
             state["run_id"],
@@ -316,146 +413,98 @@ def build_work_item_graph(
         update = {
             "worktree_path": str(wt.path),
             "branch": wt.branch,
-            "phase": state.get("phase") or "investigation",
-            "status": state.get("status") or "investigating",
+            "pipeline": [stage.model_dump() for stage in stages],
+            "cursor": state.get("cursor", 0),
+            "iterations": state.get("iterations") or {},
+            "extra_iterations": state.get("extra_iterations") or {},
+            "phase": state.get("phase") or pipe.phase_of(stages[0]),
+            "status": state.get("status") or _STATUS_OF_PHASE[pipe.phase_of(stages[0])],
             "investigation_iteration": state.get("investigation_iteration", 0),
             "implementation_iteration": state.get("implementation_iteration", 0),
         }
         return _persist(state, config, update)
 
-    def investigate(state: WorkItemState, config: RunnableConfig) -> dict:
-        it = state.get("investigation_iteration", 0) + 1
-        name = f"investigation.v{it}.md"
-        result = _call(
-            state,
-            "investigate",
-            iteration=it,
-            out_name=name,
-            inv_iteration=it,
-            impl_iteration=max(state.get("implementation_iteration", 0), 1),
-            expect_json=False,
-        )
-        _write_report(state, name, result)
+    def run_stage(state: WorkItemState, config: RunnableConfig) -> dict:
+        """Run the stage the cursor points at, then decide where the item goes next.
+
+        The one node that spends money. Everything specific to a stage — which prompt,
+        which vendor, whether the output is a verdict or a report, whether a diff is
+        captured — comes out of the `Stage`, so adding a kind of stage is a change to
+        `pipeline.py` and a prompt file, never to the topology.
+        """
+        stages = _stages(state)
+        cursor = min(state.get("cursor", 0), len(stages) - 1)
+        stage = stages[cursor]
+        key = pipe.counter_key(stage)
+        iterations = dict(state.get("iterations") or {})
+        iteration = pipe.iteration_for(stage, iterations)
+        phase = pipe.phase_of(stage)
+
+        result = _call(state, stages, stage, iteration)
+
+        name = pipe.artifact_name(stage, iteration)
+        verdict: dict | None = None
+        if stage.is_review:
+            verdict = _verdict_of(result)
+            # The verdict only ever exists in the reviewer's stdout; nothing else saves it.
+            (_item_dir(state) / name).write_text(json.dumps(verdict, indent=2), encoding="utf-8")
+            artifact_file = name
+        else:
+            _write_report(state, name, result)
+            iterations[key] = iteration
+            artifact_file = name
+            if stage.writes:
+                artifact_file = pipe.diff_name(stage, iteration)
+                wt = Worktree(path=Path(state["worktree_path"]), branch=state["branch"])
+                (_item_dir(state) / artifact_file).write_text(
+                    capture_diff(wt, state["base_ref"]), encoding="utf-8"
+                )
+
         # `not result.ok` first: the marker must survive a stage that succeeded.
-        interrupted = not result.ok and _consume_control(state, "investigate", it)
-        update = {
-            "investigation_iteration": it,
-            "phase": "investigation",
-            "status": "investigating",
+        interrupted = not result.ok and _consume_control(state, stage, iteration)
+
+        update: dict[str, Any] = {
+            "iterations": iterations,
+            "stage_id": stage.id,
+            "phase": phase,
+            "status": _STATUS_OF_PHASE[phase],
             "interrupted": interrupted,
-            "artifacts": [_artifact(state, "investigate", it, name, "report", result.ok)],
+            "artifacts": [_artifact(state, stage, iteration, artifact_file, result.ok)],
+            f"{phase}_iteration": iteration,
         }
+        if verdict is not None:
+            update["last_verdict"] = verdict
+
+        if interrupted:
+            update |= {"cursor": cursor, "next_node": "killed_stage"}
+        elif verdict is not None and not Verdict(**verdict).advances:
+            if iterations.get(key, 0) >= _limit(state, stage):
+                update |= {"cursor": cursor, "next_node": "exhausted_stage"}
+            else:
+                # Back to the stage this one reviews — the whole point of `reviews`.
+                update |= _at(stages, pipe.index_of(stages, key))
+        else:
+            update |= _advance(state, stages, cursor)
+
+        if update["next_node"] == "gate_stage":
+            update["status"] = "awaiting_gate"
+        elif update["next_node"] == "exhausted_stage":
+            update["status"] = "blocked"
         return _persist(state, config, update)
 
-    def investigation_review(state: WorkItemState, config: RunnableConfig) -> dict:
-        it = state["investigation_iteration"]
-        name = f"review.v{it}.json"
-        result = _call(
-            state,
-            "investigation_review",
-            iteration=it,
-            out_name=name,
-            inv_iteration=it,
-            impl_iteration=max(state.get("implementation_iteration", 0), 1),
-        )
-        verdict = _verdict_of(result)
-        # The verdict only ever exists in the reviewer's stdout; nothing else persists it.
-        (_item_dir(state) / name).write_text(json.dumps(verdict, indent=2), encoding="utf-8")
-
-        status = _review_status(state, "investigation", it, verdict, "investigating")
-        interrupted = not result.ok and _consume_control(state, "investigation_review", it)
-
-        update = {
-            "last_verdict": verdict,
-            "status": status,
-            "interrupted": interrupted,
-            "artifacts": [_artifact(state, "investigation_review", it, name, "verdict", result.ok)],
-        }
-        return _persist(state, config, update)
-
-    def implement(state: WorkItemState, config: RunnableConfig) -> dict:
-        it = state.get("implementation_iteration", 0) + 1
-        name = f"diff.v{it}.patch"
-        result = _call(
-            state,
-            "implement",
-            iteration=it,
-            out_name=f"implementation.v{it}.md",
-            inv_iteration=state.get("investigation_iteration") or 0,
-            impl_iteration=it,
-            expect_json=False,
-        )
-        _write_report(state, f"implementation.v{it}.md", result)
-        wt = Worktree(path=Path(state["worktree_path"]), branch=state["branch"])
-        (_item_dir(state) / name).write_text(capture_diff(wt, state["base_ref"]), encoding="utf-8")
-
-        interrupted = not result.ok and _consume_control(state, "implement", it)
-        update = {
-            "implementation_iteration": it,
-            "phase": "implementation",
-            "status": "implementing",
-            "interrupted": interrupted,
-            "artifacts": [_artifact(state, "implement", it, name, "diff", result.ok)],
-        }
-        return _persist(state, config, update)
-
-    def code_review(state: WorkItemState, config: RunnableConfig) -> dict:
-        it = state["implementation_iteration"]
-        name = f"code_review.v{it}.json"
-        result = _call(
-            state,
-            "code_review",
-            iteration=it,
-            out_name=name,
-            inv_iteration=state.get("investigation_iteration") or 0,
-            impl_iteration=it,
-        )
-        verdict = _verdict_of(result)
-        (_item_dir(state) / name).write_text(json.dumps(verdict, indent=2), encoding="utf-8")
-
-        status = _review_status(state, "final", it, verdict, "implementing")
-        interrupted = not result.ok and _consume_control(state, "code_review", it)
-
-        update = {
-            "last_verdict": verdict,
-            "status": status,
-            "interrupted": interrupted,
-            "artifacts": [_artifact(state, "code_review", it, name, "verdict", result.ok)],
-        }
-        return _persist(state, config, update)
-
-    def gate_investigation(
+    def gate_stage(
         state: WorkItemState, config: RunnableConfig
-    ) -> Command[Literal["implement", "__end__"]]:
+    ) -> Command[Literal["run_stage", "finalize", "__end__"]]:
         # interrupt() FIRST — this node re-runs from the top on resume.
+        stages = _stages(state)
+        cursor = min(state.get("cursor", 0), len(stages) - 1)
+        stage = stages[cursor]
         decision, _ = _resume(
             interrupt(
                 {
                     "kind": "gate",
-                    "gate": "investigation",
-                    "item": state["item"],
-                    "verdict": state.get("last_verdict"),
-                    "artifacts": state.get("artifacts", []),
-                    "options": ["approve", "abort"],
-                }
-            )
-        )
-        if decision == "abort":
-            update = {"status": "aborted"}
-            _persist(state, config, update)
-            return Command(update=update, goto=END)
-        update = {"phase": "implementation", "status": "implementing"}
-        _persist(state, config, update)
-        return Command(update=update, goto="implement")
-
-    def gate_final(
-        state: WorkItemState, config: RunnableConfig
-    ) -> Command[Literal["finalize", "__end__"]]:
-        decision, _ = _resume(
-            interrupt(
-                {
-                    "kind": "gate",
-                    "gate": "final",
+                    "gate": stage.gate,
+                    "stage": stage.id,
                     "item": state["item"],
                     "verdict": state.get("last_verdict"),
                     "artifacts": state.get("artifacts", []),
@@ -468,83 +517,27 @@ def build_work_item_graph(
             update = {"status": "aborted"}
             _persist(state, config, update)
             return Command(update=update, goto=END)
-        return Command(goto="finalize")
+        moved = _at(stages, cursor + 1)
+        update = {**moved, "status": _next_status(stages, moved)}
+        _persist(state, config, update)
+        return Command(update=update, goto=moved["next_node"])
 
-    def killed_investigation(
+    def exhausted_stage(
         state: WorkItemState, config: RunnableConfig
-    ) -> Command[Literal["investigate", "implement", "gate_investigation", "__end__"]]:
+    ) -> Command[Literal["run_stage", "finalize", "__end__"]]:
         # interrupt() FIRST — this node re-runs from the top on resume.
-        decision, _ = _resume(
-            interrupt(
-                {
-                    "kind": "killed",
-                    "phase": "investigation",
-                    "iteration": state.get("investigation_iteration", 0),
-                    "artifacts": state.get("artifacts", []),
-                    "options": ["retry", "skip", "abort"],
-                }
-            )
-        )
-        if decision == "abort":
-            update = {"status": "aborted", "interrupted": False}
-            _persist(state, config, update)
-            return Command(update=update, goto=END)
-        if decision == "skip":
-            # skip advances past the *stage*, not past a human gate the run configured.
-            if "investigation" in state.get("gates", []):
-                update = {"interrupted": False, "status": "awaiting_gate"}
-                _persist(state, config, update)
-                return Command(update=update, goto="gate_investigation")
-            update = {
-                "interrupted": False,
-                "phase": "implementation",
-                "status": "implementing",
-            }
-            _persist(state, config, update)
-            return Command(update=update, goto="implement")
-        update = {"interrupted": False, "status": "investigating"}
-        _persist(state, config, update)
-        return Command(update=update, goto="investigate")
-
-    def killed_implementation(
-        state: WorkItemState, config: RunnableConfig
-    ) -> Command[Literal["implement", "gate_final", "finalize", "__end__"]]:
-        decision, _ = _resume(
-            interrupt(
-                {
-                    "kind": "killed",
-                    "phase": "implementation",
-                    "iteration": state.get("implementation_iteration", 0),
-                    "artifacts": state.get("artifacts", []),
-                    "options": ["retry", "skip", "abort"],
-                }
-            )
-        )
-        if decision == "abort":
-            update = {"status": "aborted", "interrupted": False}
-            _persist(state, config, update)
-            return Command(update=update, goto=END)
-        if decision == "skip":
-            if "final" in state.get("gates", []):
-                update = {"interrupted": False, "status": "awaiting_gate"}
-                _persist(state, config, update)
-                return Command(update=update, goto="gate_final")
-            update = {"interrupted": False}
-            _persist(state, config, update)
-            return Command(update=update, goto="finalize")
-        update = {"interrupted": False, "status": "implementing"}
-        _persist(state, config, update)
-        return Command(update=update, goto="implement")
-
-    def exhausted_investigation(
-        state: WorkItemState, config: RunnableConfig
-    ) -> Command[Literal["investigate", "implement", "__end__"]]:
+        stages = _stages(state)
+        cursor = min(state.get("cursor", 0), len(stages) - 1)
+        stage = stages[cursor]
+        key = pipe.counter_key(stage)
         decision, extra = _resume(
             interrupt(
                 {
                     "kind": "loop_exhausted",
-                    "phase": "investigation",
-                    "iterations": state["investigation_iteration"],
+                    "phase": pipe.phase_of(stage),
+                    "stage": stage.id,
+                    "reviews": stage.reviews,
+                    "iterations": (state.get("iterations") or {}).get(key, 0),
                     "verdict": state.get("last_verdict"),
                     "artifacts": state.get("artifacts", []),
                     "options": ["accept", "more", "abort"],
@@ -556,43 +549,63 @@ def build_work_item_graph(
             _persist(state, config, update)
             return Command(update=update, goto=END)
         if decision == "more":
+            granted = dict(state.get("extra_iterations") or {})
+            granted[key] = int(granted.get(key, 0)) + extra
+            moved = _at(stages, pipe.index_of(stages, key))
             update = {
-                "max_iterations": _max_iterations(state) + extra,
-                "status": "investigating",
+                **moved,
+                "extra_iterations": granted,
+                "status": _next_status(stages, moved),
             }
             _persist(state, config, update)
-            return Command(update=update, goto="investigate")
-        update = {"phase": "implementation", "status": "implementing"}
+            return Command(update=update, goto=moved["next_node"])
+        # "accept anyway" is the human overriding the reviewer, so it clears the whole
+        # loop — including the gate, which would only ask the same question again.
+        moved = _past_loop(state, stages, stage, gated=False)
+        update = {**moved, "status": _next_status(stages, moved)}
         _persist(state, config, update)
-        return Command(update=update, goto="implement")
+        return Command(update=update, goto=moved["next_node"])
 
-    def exhausted_implementation(
+    def killed_stage(
         state: WorkItemState, config: RunnableConfig
-    ) -> Command[Literal["implement", "finalize", "__end__"]]:
-        decision, extra = _resume(
+    ) -> Command[Literal["run_stage", "gate_stage", "finalize", "__end__"]]:
+        # interrupt() FIRST — this node re-runs from the top on resume.
+        stages = _stages(state)
+        cursor = min(state.get("cursor", 0), len(stages) - 1)
+        stage = stages[cursor]
+        decision, _ = _resume(
             interrupt(
                 {
-                    "kind": "loop_exhausted",
-                    "phase": "implementation",
-                    "iterations": state["implementation_iteration"],
-                    "verdict": state.get("last_verdict"),
+                    "kind": "killed",
+                    "phase": pipe.phase_of(stage),
+                    "stage": stage.id,
+                    "role": stage.role,
+                    "iteration": (state.get("iterations") or {}).get(pipe.counter_key(stage), 0),
                     "artifacts": state.get("artifacts", []),
-                    "options": ["accept", "more", "abort"],
+                    "options": ["retry", "skip", "abort"],
                 }
             )
         )
         if decision == "abort":
-            update = {"status": "aborted"}
+            update = {"status": "aborted", "interrupted": False}
             _persist(state, config, update)
             return Command(update=update, goto=END)
-        if decision == "more":
-            update = {
-                "max_iterations": _max_iterations(state) + extra,
-                "status": "implementing",
-            }
-            _persist(state, config, update)
-            return Command(update=update, goto="implement")
-        return Command(goto="finalize")
+        if decision == "skip":
+            # skip advances past the *loop*, not past a human gate the run configured.
+            moved = _past_loop(state, stages, stage, gated=True)
+        else:
+            moved = _at(stages, cursor)
+        update = {**moved, "interrupted": False, "status": _next_status(stages, moved)}
+        _persist(state, config, update)
+        return Command(update=update, goto=moved["next_node"])
+
+    def _next_status(stages: list[Stage], moved: dict) -> str:
+        """The status implied by where the item is heading."""
+        if moved["next_node"] == "gate_stage":
+            return "awaiting_gate"
+        if moved["next_node"] == "finalize":
+            return "implementing"
+        return _STATUS_OF_PHASE[pipe.phase_of(stages[moved["cursor"]])]
 
     def finalize(state: WorkItemState, config: RunnableConfig) -> dict:
         """Commit the accepted work, then mark the item done.
@@ -614,147 +627,47 @@ def build_work_item_graph(
                 commit_worktree(wt, message)
             except (RuntimeError, OSError) as exc:
                 log.warning("could not commit %s: %s", item["item_id"], exc)
-        return _persist(state, config, {"status": "done", "phase": "done"})
+        return _persist(state, config, {"status": "done", "phase": "done", "next_node": "finalize"})
 
     # ---- routers -------------------------------------------------------
 
-    def after_investigate(
-        state: WorkItemState,
-    ) -> Literal["killed_investigation", "investigation_review"]:
-        return "killed_investigation" if state.get("interrupted") else "investigation_review"
-
-    def after_implement(state: WorkItemState) -> Literal["killed_implementation", "code_review"]:
-        return "killed_implementation" if state.get("interrupted") else "code_review"
-
-    def after_investigation_review(
-        state: WorkItemState,
-    ) -> Literal[
-        "investigate",
-        "gate_investigation",
-        "implement",
-        "exhausted_investigation",
-        "killed_investigation",
-    ]:
-        if state.get("interrupted"):
-            return "killed_investigation"
-        verdict = Verdict(**state["last_verdict"])
-        if verdict.advances:
-            if "investigation" in state.get("gates", []):
-                return "gate_investigation"
-            return "implement"
-        if state["investigation_iteration"] >= _max_iterations(state):
-            return "exhausted_investigation"
-        return "investigate"
-
-    def after_code_review(
-        state: WorkItemState,
-    ) -> Literal[
-        "implement",
-        "gate_final",
-        "finalize",
-        "exhausted_implementation",
-        "killed_implementation",
-    ]:
-        if state.get("interrupted"):
-            return "killed_implementation"
-        verdict = Verdict(**state["last_verdict"])
-        if verdict.advances:
-            return "gate_final" if "final" in state.get("gates", []) else "finalize"
-        if state["implementation_iteration"] >= _max_iterations(state):
-            return "exhausted_implementation"
-        return "implement"
+    def after_stage(state: WorkItemState) -> str:
+        return state.get("next_node") or "finalize"
 
     def after_setup(state: WorkItemState) -> str:
         """Re-entry point for a thread that is already part-way through.
 
         Re-invoking a paused thread with input restarts the graph from START rather than
         resuming the pending interrupt, so without this the gate that was waiting for a
-        human would be reached by re-running the investigation that produced it.
+        human would be reached by re-running the stage that produced it. `next_node` is
+        written by whichever node last committed, so this is a lookup — the previous
+        version reconstructed the position from four counters and got it wrong twice.
         """
         if state.get("status") in {"done", "aborted"} or state.get("phase") == "done":
             return END
         if state.get("interrupted"):
             # The human never answered the kill; replaying the stage would spend a
             # second agent call to ask the same question.
-            return (
-                "killed_implementation"
-                if state.get("phase") == "implementation"
-                else "killed_investigation"
-            )
-        if state.get("phase") == "implementation":
-            if not state.get("implementation_iteration") or not state.get("last_verdict"):
-                return "implement"
-            return after_code_review(state)
-        if state["item"].get("skip_investigation") and not state.get("investigation_iteration"):
-            # phase is still "investigation" on a fresh thread; implement() sets it.
-            return "implement"
-        if not state.get("investigation_iteration") or not state.get("last_verdict"):
-            return "investigate"
-        return after_investigation_review(state)
+            return "killed_stage"
+        return state.get("next_node") or "run_stage"
 
     # ---- wiring --------------------------------------------------------
+
+    _TARGETS = ["run_stage", "gate_stage", "exhausted_stage", "killed_stage", "finalize"]
 
     builder = (
         StateGraph(WorkItemState)
         .add_node("setup_worktree", setup_worktree)
-        .add_node("investigate", investigate)
-        .add_node("investigation_review", investigation_review)
-        .add_node("gate_investigation", gate_investigation)
-        .add_node("exhausted_investigation", exhausted_investigation)
-        .add_node("implement", implement)
-        .add_node("code_review", code_review)
-        .add_node("gate_final", gate_final)
-        .add_node("exhausted_implementation", exhausted_implementation)
-        .add_node("killed_investigation", killed_investigation)
-        .add_node("killed_implementation", killed_implementation)
+        .add_node("run_stage", run_stage)
+        .add_node("gate_stage", gate_stage)
+        .add_node("exhausted_stage", exhausted_stage)
+        .add_node("killed_stage", killed_stage)
         .add_node("finalize", finalize)
         .add_edge(START, "setup_worktree")
-        .add_conditional_edges(
-            "setup_worktree",
-            after_setup,
-            [
-                "investigate",
-                "gate_investigation",
-                "exhausted_investigation",
-                "implement",
-                "gate_final",
-                "exhausted_implementation",
-                "finalize",
-                "killed_investigation",
-                "killed_implementation",
-                END,
-            ],
-        )
-        .add_conditional_edges(
-            "investigate", after_investigate, ["killed_investigation", "investigation_review"]
-        )
-        .add_conditional_edges(
-            "investigation_review",
-            after_investigation_review,
-            [
-                "investigate",
-                "gate_investigation",
-                "implement",
-                "exhausted_investigation",
-                "killed_investigation",
-            ],
-        )
-        .add_conditional_edges(
-            "implement", after_implement, ["killed_implementation", "code_review"]
-        )
-        .add_conditional_edges(
-            "code_review",
-            after_code_review,
-            [
-                "implement",
-                "gate_final",
-                "finalize",
-                "exhausted_implementation",
-                "killed_implementation",
-            ],
-        )
+        .add_conditional_edges("setup_worktree", after_setup, [*_TARGETS, END])
+        .add_conditional_edges("run_stage", after_stage, _TARGETS)
         .add_edge("finalize", END)
     )
-    # gate_* and exhausted_* nodes route via Command(goto=…) only — deliberately
-    # no static edges out of them, or both targets would execute.
+    # gate_stage, exhausted_stage and killed_stage route via Command(goto=…) only —
+    # deliberately no static edges out of them, or both targets would execute.
     return builder.compile(checkpointer=checkpointer)

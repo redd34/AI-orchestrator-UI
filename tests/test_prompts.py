@@ -237,10 +237,10 @@ def test_rejected_investigator_is_pointed_at_its_previous_report():
         "worktree": "/wt",
         "iteration": 2,
         "paths": {
-            "investigation": "/runs/r/i/investigation.v2.md",
-            "prior_investigation": "/runs/r/i/investigation.v1.md",
-            "diff": "/runs/r/i/diff.v1.patch",
-            "out": "/runs/r/i/investigation.v2.md",
+            "investigation": "/runs/r/i/investigate.v2.md",
+            "prior_investigation": "/runs/r/i/investigate.v1.md",
+            "diff": "/runs/r/i/implement.diff.v1.patch",
+            "out": "/runs/r/i/investigate.v2.md",
         },
         "prior_verdict": {
             "blocking": [{"what": "null deref", "where": "a.py:1", "why": "crashes"}],
@@ -248,7 +248,7 @@ def test_rejected_investigator_is_pointed_at_its_previous_report():
         },
     }
     user = render("investigate", "claude", ctx).user
-    assert "/runs/r/i/investigation.v1.md" in user
+    assert "/runs/r/i/investigate.v1.md" in user
     assert "revise" in user.lower()
 
 
@@ -261,10 +261,10 @@ def test_first_round_investigator_is_not_pointed_at_a_file_that_does_not_exist()
         "worktree": "/wt",
         "iteration": 1,
         "paths": {
-            "investigation": "/runs/r/i/investigation.v1.md",
+            "investigation": "/runs/r/i/investigate.v1.md",
             "prior_investigation": "",
-            "diff": "/runs/r/i/diff.v1.patch",
-            "out": "/runs/r/i/investigation.v1.md",
+            "diff": "/runs/r/i/implement.diff.v1.patch",
+            "out": "/runs/r/i/investigate.v1.md",
         },
         "prior_verdict": None,
     }

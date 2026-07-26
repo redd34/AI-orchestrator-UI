@@ -189,16 +189,16 @@ def test_happy_path_writes_versioned_artifacts(repo, tmp_path):
     graph, _ = _graph([REPORT, APPROVE, REPORT, APPROVE])
     result = graph.invoke(_state(repo, tmp_path), {"configurable": {"thread_id": "t1d"}})
     assert _names(result) == [
-        "investigation.v1.md",
-        "review.v1.json",
-        "diff.v1.patch",
+        "investigate.v1.md",
+        "investigation_review.v1.json",
+        "implement.diff.v1.patch",
         "code_review.v1.json",
     ]
     # The two verdict files and the diff are written by the graph itself.
     d = _item_dir(tmp_path)
-    assert json.loads((d / "review.v1.json").read_text())["approved"] is True
+    assert json.loads((d / "investigation_review.v1.json").read_text())["approved"] is True
     assert json.loads((d / "code_review.v1.json").read_text())["approved"] is True
-    assert (d / "diff.v1.patch").exists()
+    assert (d / "implement.diff.v1.patch").exists()
 
 
 def test_first_round_prompts_carry_no_prior_verdict(repo, tmp_path):
@@ -244,26 +244,26 @@ def test_implementation_reads_the_approved_investigation_version(repo, tmp_path)
     graph.invoke(_state(repo, tmp_path), {"configurable": {"thread_id": "t2c"}})
     implement_prompt = stub.calls[4].bundle.user
     code_review_prompt = stub.calls[5].bundle.user
-    assert "investigation.v2.md" in implement_prompt
-    assert "investigation.v1.md" not in implement_prompt
-    assert "investigation.v2.md" in code_review_prompt
-    assert "diff.v1.patch" in code_review_prompt
+    assert "investigate.v2.md" in implement_prompt
+    assert "investigate.v1.md" not in implement_prompt
+    assert "investigate.v2.md" in code_review_prompt
+    assert "implement.diff.v1.patch" in code_review_prompt
 
 
 def test_artifacts_accumulate_across_iterations(repo, tmp_path):
     graph, _ = _graph([REPORT, REJECT, REPORT, APPROVE, REPORT, APPROVE])
     result = graph.invoke(_state(repo, tmp_path), {"configurable": {"thread_id": "t2d"}})
     assert _names(result) == [
-        "investigation.v1.md",
-        "review.v1.json",
-        "investigation.v2.md",
-        "review.v2.json",
-        "diff.v1.patch",
+        "investigate.v1.md",
+        "investigation_review.v1.json",
+        "investigate.v2.md",
+        "investigation_review.v2.json",
+        "implement.diff.v1.patch",
         "code_review.v1.json",
     ]
     d = _item_dir(tmp_path)
-    assert json.loads((d / "review.v1.json").read_text())["approved"] is False
-    assert json.loads((d / "review.v2.json").read_text())["approved"] is True
+    assert json.loads((d / "investigation_review.v1.json").read_text())["approved"] is False
+    assert json.loads((d / "investigation_review.v2.json").read_text())["approved"] is True
 
 
 # ---------------------------------------------------------------------------
@@ -279,9 +279,9 @@ def test_rejected_implementation_loops_then_converges(repo, tmp_path):
     assert result["status"] == "done"
     assert [role_of(c) for c in stub.calls][-2:] == ["implement", "code_review"]
     assert _names(result)[-4:] == [
-        "diff.v1.patch",
+        "implement.diff.v1.patch",
         "code_review.v1.json",
-        "diff.v2.patch",
+        "implement.diff.v2.patch",
         "code_review.v2.json",
     ]
     assert "cites a line that does not exist" in stub.calls[4].bundle.user
@@ -302,7 +302,7 @@ def test_diff_is_captured_from_the_worktree(repo, tmp_path):
     runner = WritingRunner([REPORT, APPROVE, REPORT, APPROVE])
     graph = build_work_item_graph(checkpointer=InMemorySaver(), runner_factory=lambda spec: runner)
     graph.invoke(_state(repo, tmp_path), {"configurable": {"thread_id": "t3b"}})
-    diff = _item_dir(tmp_path).joinpath("diff.v1.patch").read_text()
+    diff = _item_dir(tmp_path).joinpath("implement.diff.v1.patch").read_text()
     assert "new_file.py" in diff
     assert "print('x')" in diff
 
@@ -319,7 +319,8 @@ def test_failed_reviewer_call_becomes_a_blocking_verdict(repo, tmp_path):
     result = graph.invoke(_state(repo, tmp_path), {"configurable": {"thread_id": "t4a"}})
     assert result["status"] == "done"
     assert result["investigation_iteration"] == 2
-    first_verdict = json.loads(_item_dir(tmp_path).joinpath("review.v1.json").read_text())
+    verdict_file = _item_dir(tmp_path) / "investigation_review.v1.json"
+    first_verdict = json.loads(verdict_file.read_text())
     assert first_verdict["approved"] is False
     assert "boom" in json.dumps(first_verdict)
     assert result["artifacts"][1]["ok"] is False
@@ -371,7 +372,10 @@ def test_more_at_an_exhausted_loop_grants_further_iterations(repo, tmp_path):
     assert stub.call_count == 2
 
     done = graph.invoke(Command(resume={"decision": "more", "extra": 2}), cfg)
-    assert done["max_iterations"] == 3
+    # The grant is recorded against the loop it was made for, not by raising the run's
+    # own `max_iterations` — which the parent re-sends, and would therefore revoke.
+    assert done["extra_iterations"] == {"investigate": 2}
+    assert done["max_iterations"] == 1
     assert done["investigation_iteration"] == 2
     assert done["status"] == "done"
     assert stub.call_count == 6
@@ -610,8 +614,8 @@ def test_orchestrator_writes_producer_reports_to_disk(repo, tmp_path):
     graph.invoke(_state(repo, tmp_path), {"configurable": {"thread_id": "artifacts"}})
 
     item_dir = tmp_path / "runs" / "r1" / "i1"
-    investigation = item_dir / "investigation.v1.md"
-    implementation = item_dir / "implementation.v1.md"
+    investigation = item_dir / "investigate.v1.md"
+    implementation = item_dir / "implement.v1.md"
 
     assert investigation.exists(), "the orchestrator must persist the investigation itself"
     assert "greet() has no docstring" in investigation.read_text()

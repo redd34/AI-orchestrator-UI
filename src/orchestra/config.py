@@ -33,7 +33,17 @@ def user_config_path() -> Path:
 # Only these may be set from a config file. An allow-list rather than a passthrough:
 # a typo'd key should be a loud error, not a setting that silently does nothing.
 _DEFAULT_KEYS = frozenset(
-    {"base_ref", "gates", "max_iterations", "max_parallel", "runs_root", "repo"}
+    {
+        "base_ref",
+        "gates",
+        "max_iterations",
+        "max_parallel",
+        "runs_root",
+        "repo",
+        # A template name, or a path to a JSON stage list. `[[pipeline]]` below is the
+        # other way to say this — inline, when the pipeline is specific to the repo.
+        "pipeline",
+    }
 )
 _SERVER_KEYS = frozenset({"host", "port", "runs_root"})
 
@@ -92,11 +102,21 @@ def load_config(start: Path | None = None, *, explicit: Path | None = None) -> d
 def _validate(data: dict[str, Any], path: Path) -> dict[str, Any]:
     if not data:
         return {}
-    unknown = set(data) - {"defaults", "agent_specs", "prompt_overrides", "server"}
+    unknown = set(data) - {"defaults", "agent_specs", "prompt_overrides", "server", "pipeline"}
     if unknown:
         raise ConfigError(
             f"{path}: unknown section(s) {sorted(unknown)}; "
-            "expected [defaults], [agent_specs.<role>], [prompt_overrides] or [server]"
+            "expected [defaults], [agent_specs.<role>], [prompt_overrides], [server] "
+            "or [[pipeline]]"
+        )
+    # `[[pipeline]]` is an array of tables, one per stage, in order. Its *contents* are
+    # `Stage`'s business (and `pipeline.validate`'s); all this checks is that the author
+    # wrote `[[pipeline]]` and not `[pipeline]`, which TOML would hand over as a table and
+    # the pipeline layer would then reject with a much less helpful message.
+    stages = data.get("pipeline")
+    if stages is not None and not isinstance(stages, list):
+        raise ConfigError(
+            f"{path}: [pipeline] must be an array of tables — write [[pipeline]], one per stage"
         )
     for section, allowed in (("defaults", _DEFAULT_KEYS), ("server", _SERVER_KEYS)):
         block = data.get(section) or {}

@@ -29,10 +29,12 @@ costs a full implementation pass.
 
 # Task
 Diff under review: {{ paths.diff }}
-Investigation that motivated it: {{ paths.investigation }}
-If no investigation file exists at that path, this item skipped investigation: review the
-diff against the item's description and acceptance criteria alone.
-Worktree (read the surrounding code here): {{ worktree }}
+{% if paths.investigation %}Investigation that motivated it: {{ paths.investigation }}
+If that file does not exist, review the diff against the item's description and acceptance
+criteria alone.
+{% else %}This item has no investigation stage: review the diff against the item's
+description and acceptance criteria alone.
+{% endif %}Worktree (read the surrounding code here): {{ worktree }}
 Iteration: {{ iteration }}
 
 Work item: {{ item.title }}

@@ -20,10 +20,12 @@ Work item: {{ item.title }}
 {% if item.acceptance %}Acceptance criteria:
 {% for a in item.acceptance %}- {{ a }}
 {% endfor %}{% endif %}
-Approved investigation (implement this): {{ paths.investigation }}
-If no investigation file exists at that path, this item skipped investigation: plan directly
-from the item's description and acceptance criteria above, and keep the change minimal.
-Worktree (edit files here): {{ worktree }}
+{% if paths.investigation %}Approved investigation (implement this): {{ paths.investigation }}
+If that file does not exist, plan directly from the item's description and acceptance
+criteria above, and keep the change minimal.
+{% else %}This item has no investigation stage: plan directly from the description and
+acceptance criteria above, and keep the change minimal.
+{% endif %}Worktree (edit files here): {{ worktree }}
 Iteration: {{ iteration }}
 
 {% if prior_verdict %}

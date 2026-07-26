@@ -536,7 +536,7 @@ def test_reset_keeps_the_run_its_registry_row_and_its_artifacts(
     repo, tmp_path, db, stub, items_file
 ):
     run_id = _paused_run(repo, tmp_path, stub, items_file)
-    artifact = tmp_path / "runs" / run_id / "item-1" / "investigation.v1.md"
+    artifact = tmp_path / "runs" / run_id / "item-1" / "investigate.v1.md"
     assert artifact.exists(), "the run should have written an investigation artifact"
 
     _ok(_invoke("reset", run_id, "--yes"))

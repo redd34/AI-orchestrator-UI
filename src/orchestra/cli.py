@@ -34,6 +34,7 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.types import Command
 from pydantic import ValidationError
 
+from orchestra import pipeline as pipe
 from orchestra.config import ConfigError, load_config, pick
 from orchestra.graph import build_run_graph, latest_results
 from orchestra.runners.base import BaseRunner
@@ -45,6 +46,7 @@ from orchestra.schemas import (
     AgentSpec,
 )
 from orchestra.store import DEFAULT_DB, Store
+from orchestra.templates import TEMPLATES, template
 from orchestra.workspace import Worktree, branch_name, purge_item, reset_worktree, worktree_path
 
 app = typer.Typer(
@@ -189,6 +191,38 @@ def _open_run_graph() -> Iterator[tuple[Any, Store, Any]]:
 # ---------------------------------------------------------------------------
 # parsing and rendering
 # ---------------------------------------------------------------------------
+
+
+def _load_pipeline(ref: str | None) -> list[dict] | None:
+    """Resolve `--pipeline` to a validated stage list: a template name or a JSON file.
+
+    A name is tried first because it is the common case and cheap to check; anything else
+    is treated as a path. Both failure modes are `typer.BadParameter`, because a pipeline
+    that cannot run must stop the command rather than surface as a broken first stage
+    minutes later — the pipeline *is* the configuration now.
+    """
+    if ref is None:
+        return None
+    if ref in TEMPLATES:
+        return template(ref)
+    path = Path(ref).expanduser()
+    if not path.exists():
+        raise typer.BadParameter(
+            f"--pipeline {ref!r} is neither a template name ({', '.join(sorted(TEMPLATES))}) "
+            f"nor an existing file"
+        )
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise typer.BadParameter(f"could not read pipeline {path}: {exc}") from None
+    # A file may hold the stage list directly, or the {name,title,stages} shape the UI
+    # exports, because that is what "save this pipeline" produces.
+    if isinstance(raw, dict):
+        raw = raw.get("stages")
+    try:
+        return [stage.model_dump() for stage in pipe.validate(raw, check_prompts=True)]
+    except pipe.PipelineError as exc:
+        raise typer.BadParameter(f"{path}: {exc}") from None
 
 
 def _parse_gates(raw: str) -> list[str]:
@@ -343,6 +377,16 @@ def run(
             help='JSON file: {role: "extra prompt text"}, appended to that role\'s system prompt.',
         ),
     ] = None,
+    pipeline_ref: Annotated[
+        str | None,
+        typer.Option(
+            "--pipeline",
+            help=(
+                "The ordered stages to drive every item through: a template name, or a "
+                "path to a JSON file of stages. See `orchestra pipelines`."
+            ),
+        ),
+    ] = None,
     config_file: Annotated[Path | None, CONFIG_OPTION] = None,
 ) -> None:
     """Start a run from a goal or a list of work items."""
@@ -401,6 +445,15 @@ def run(
             )
         overrides = {**overrides, **raw}
 
+    # The flag wins over the config file, which wins over "build the default from
+    # agent_specs" — the same layering every other setting here follows.
+    stages = _load_pipeline(pick(config, "defaults", "pipeline", pipeline_ref, None))
+    if stages is None and config.get("pipeline"):
+        try:
+            stages = [s.model_dump() for s in pipe.validate(config["pipeline"])]
+        except pipe.PipelineError as exc:
+            raise typer.BadParameter(f"config pipeline: {exc}") from None
+
     run_id = run_id_opt or f"r-{uuid.uuid4().hex[:8]}"
     state: dict[str, Any] = {
         "run_id": run_id,
@@ -411,6 +464,7 @@ def run(
         "runs_root": str((Path(runs_root) if runs_root else Path.cwd() / "runs").resolve()),
         "agent_specs": specs,
         "prompt_overrides": overrides,
+        "pipeline": stages,
         "gates": list(parsed_gates),
         "max_iterations": max_iterations,
         "max_parallel": max_parallel,
@@ -422,6 +476,44 @@ def run(
         with _open_run_graph() as (graph, _store, _cp):
             result = graph.invoke(state, _cfg(run_id))
         _render_pass(run_id, result)
+
+
+@app.command()
+def pipelines(
+    name: Annotated[
+        str | None,
+        typer.Argument(help="Print this template's stages as JSON, ready to edit and pass back."),
+    ] = None,
+) -> None:
+    """List the pipeline templates, or print one as JSON to edit.
+
+    `orchestra pipelines tdd > my.json`, edit it, `orchestra run --pipeline my.json`. That
+    round trip is the whole point: a template is a starting position, not a menu item.
+    """
+    if name is not None:
+        try:
+            typer.echo(json.dumps(template(name), indent=2))
+        except pipe.PipelineError as exc:
+            raise typer.BadParameter(str(exc)) from None
+        return
+
+    for key, entry in TEMPLATES.items():
+        stages = pipe.parse(entry["stages"])
+        typer.echo(f"{key}  —  {entry['title']}")
+        typer.echo(f"  {entry['description']}")
+        typer.echo(f"  {pipe.summary(stages)}")
+        for stage in stages:
+            bits = [f"    {stage.id:<20} {stage.role:<22} {stage.agent.vendor}"]
+            if stage.reviews:
+                bits.append(f"reviews {stage.reviews}")
+            if stage.gate:
+                bits.append(f"gate:{stage.gate}")
+            if stage.writes:
+                bits.append("writes")
+            typer.echo("  ".join(bits))
+            if stage.instruction:
+                typer.echo(f"      ask: {stage.instruction[:96]}")
+        typer.echo("")
 
 
 @app.command()
