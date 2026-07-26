@@ -56,7 +56,7 @@ state".
 **Context.** Nodes must pass substantial work products between vendors.
 
 **Choice.** Every node writes a file; state holds the path. Versioned per iteration
-(`investigation.v2.md`), never overwritten.
+(`investigate.v2.md`), never overwritten.
 
 **Consequence.** Two different vendors with two different context windows can't share memory, so
 this is the only thing that works. It also makes cross-vendor review honest — the reviewer reads
@@ -439,3 +439,98 @@ the failure stays visible in every subsequent pass's output rather than being re
 retry path is deliberately "any decision" — the human is answering a `failed` row, and there is
 no gate to be precise about. `RunnerError` is still re-raised rather than recorded, so a runaway
 loop in a test surfaces as an exception instead of hiding behind a `failed` row.
+
+---
+
+## 25. The pipeline is data, and one node runs every stage
+
+**Context.** The child graph had `investigate`, `investigation_review`, `implement` and
+`code_review` as four named nodes wired into two loops. Which vendor filled a role was
+configurable; the order, the number of stages, and what each agent was actually asked for were
+not. "Run these three vendors in this order on this task, each on a specific part" — the thing
+the tool is for — was a code change.
+
+**Choice.** A pipeline is an ordered list of `Stage`s in graph state. `reviews` names the stage
+a reviewer sends work back to; `instruction` is the part of the job this agent is asked for;
+`gate` names a pause. `work_item.py` has **one** node that calls an agent, and reads all of
+that out of `pipeline[cursor]`. The classic four are `pipeline.default_pipeline()`, built from
+`agent_specs`, so nothing that worked before changed.
+
+**Rejected: a graph compiled per pipeline.** A compiled graph is shared across every thread,
+and pipelines differ *per item* — the whole point. Compiling one per item would mean a graph
+cache keyed on pipeline shape, and the checkpointed node names would then depend on the
+pipeline an item started with, which is exactly the thing that must survive an edit.
+
+**Consequence.** Adding a kind of stage is a change to `pipeline.py` and a prompt file, never to
+the topology. Nodes must compute their own destination into `next_node`, because a LangGraph
+router cannot write state — which turned out to be the better design anyway: re-entry after a
+replay became a lookup instead of a reconstruction from four counters, and the old
+reconstruction had already been wrong twice.
+
+Two things had to move with it. Artifacts are named after the **stage**, not the role, because
+a pipeline may run `implement` twice with different briefs and `(role, iteration)` stopped being
+unique. And the recursion limit is computed from the pipeline: LangGraph's default 25
+super-steps fits four stages at three rounds only just, and a longer pipeline would have died
+with `GraphRecursionError` — reported as a *failed* item — rather than pausing at the
+exhausted-loop gate that exists to ask about it.
+
+---
+
+## 26. Iterations belong to a loop, keyed by the producer
+
+**Context.** Two counters, `investigation_iteration` and `implementation_iteration`, named the
+two phases that used to exist. With an arbitrary stage list there is no fixed set of phases —
+but there is still a well-defined "round", because a producer and the reviewers pointed at it
+form a loop.
+
+**Choice.** `iterations: dict[str, int]`, keyed by the **producer's** stage id. A reviewer reads
+its target's counter rather than owning one. `extra_iterations`, keyed the same way, holds a
+`more` grant.
+
+**Consequence.** `implement.v2.md` still pairs with `code_review.v2.json`, and two reviewers of
+one producer share a round rather than inventing two. A `more` grant is separate from
+`max_iterations` specifically because the parent re-sends `max_iterations` on a fresh
+invocation: keeping the grant in the same field meant re-sending revoked it, which is the bug
+that `_child_input`'s "omit it once the thread has one" was working around. Now it cannot
+happen at all. `investigation_iteration` and `implementation_iteration` survive as display
+mirrors for the registry and the UI, derived from the running stage's role.
+
+---
+
+## 27. Pipeline validation happens at the form, never mid-run
+
+**Context.** A pipeline can be wrong in ways that are silent until an agent has already been
+paid for: a reviewer pointed at a stage that runs after it never converges; a duplicate stage id
+makes two stages overwrite each other's artifacts; a writer under `read-only` cannot create a
+file, so it produces an empty diff and a reviewer that rejects every round for work that never
+happened.
+
+**Choice.** `pipeline.validate` is called by the CLI (`--pipeline`), by the launch request, by
+`normalize_items` for a per-item pipeline, and by `POST /api/pipeline/validate` on every
+keystroke in the builder. Launch stays disabled while it fails. `PipelineError` names the stage
+by id, because a pipeline is edited by id and an index is not actionable.
+
+**Consequence.** Every one of those mistakes costs a second rather than one agent call and five
+minutes. One asymmetry is deliberate: `default_pipeline` *upgrades* a read-only sandbox on its
+writing stage instead of rejecting it, because there `writes` is orchestra's own claim about the
+stage and the launch form's `{"implement": {"vendor": "codex"}}` carries no sandbox at all. In an
+authored pipeline the sandbox is a field you set, and the contradiction is an error.
+
+There is deliberately no "at least one producer" rule: the reviewer rules already guarantee one,
+so it would be an unreachable branch. `tests/test_pipeline.py` pins that reasoning instead.
+
+---
+
+## 28. The page holds no vocabulary of its own
+
+**Context.** The old launch form hardcoded `ROLES_HINT` and `VENDORS` in `app.js`, with a comment
+admitting it. Adding a vendor to `schemas.py` left the form offering the old three.
+
+**Choice.** `GET /api/vocabulary` returns vendors, efforts, sandboxes, roles, gate names,
+templates and the default pipeline, read off the `Literal`s in `schemas.py`. The page renders
+whatever it gets. `"stub"` is filtered out — it is a test runner, and offering it in a launch
+form would be offering a no-op run.
+
+**Consequence.** The builder cannot go stale, and the same endpoint documents the vocabulary for
+anything else driving the API. The cost is one request on first opening the dialog, cached for
+the page's lifetime.
