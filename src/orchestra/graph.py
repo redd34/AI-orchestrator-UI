@@ -42,6 +42,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 
+from orchestra import pipeline as pipe
 from orchestra.prompts.loader import render
 from orchestra.runners.base import BaseRunner, RunnerError
 from orchestra.schemas import (
@@ -132,6 +133,13 @@ def normalize_items(raw: Any) -> list[dict]:
             candidate = f"{item_id}-{suffix}"
         seen.add(candidate)
         acceptance = entry.get("acceptance")
+        # Validated here rather than at the first stage: a pipeline whose reviewer points
+        # forwards never converges, and finding that out five minutes in costs an agent
+        # call. `pipe.validate` raises `PipelineError`, which the CLI and the launch form
+        # both surface as a bad parameter before anything is spawned.
+        custom = entry.get("pipeline")
+        if custom:
+            custom = [stage.model_dump() for stage in pipe.validate(custom)]
         items.append(
             WorkItem(
                 item_id=candidate,
@@ -139,6 +147,7 @@ def normalize_items(raw: Any) -> list[dict]:
                 description=str(entry.get("description") or title),
                 acceptance=[str(a) for a in (acceptance or []) if str(a).strip()],
                 skip_investigation=bool(entry.get("skip_investigation")),
+                pipeline=custom or None,
             ).model_dump()
         )
     return items
@@ -175,12 +184,26 @@ def _decision(payload: Any) -> tuple[str, Any]:
     return "approve", None
 
 
+def item_pipeline(state: RunState, item: dict) -> list[dict]:
+    """The stage list one item is driven through: its own, else the run's, else the default."""
+    return pipe.resolve(
+        item=item,
+        run_pipeline=state.get("pipeline"),
+        agent_specs=_specs(state),
+    )
+
+
 def _child_input(state: RunState, item: dict, existing: dict) -> dict:
     """The input for a *fresh* child invocation.
 
     `max_iterations` is omitted once the thread has one of its own: a human who granted
     "more" at an exhausted loop raised it, and re-sending the run's value would revoke
     that grant and drop the item straight back onto the same gate.
+
+    `pipeline` is omitted for the same reason and a stronger one: it is resolved once, on
+    the item's first pass, and a pipeline edited between passes must not change what a
+    half-finished item is doing — the cursor it is holding indexes the list it started
+    with.
     """
     payload: dict[str, Any] = {
         "run_id": state["run_id"],
@@ -194,6 +217,8 @@ def _child_input(state: RunState, item: dict, existing: dict) -> dict:
     }
     if not existing.get("max_iterations"):
         payload["max_iterations"] = state.get("max_iterations") or DEFAULT_MAX_ITERATIONS
+    if not existing.get("pipeline"):
+        payload["pipeline"] = item_pipeline(state, item)
     return payload
 
 
@@ -264,6 +289,10 @@ def build_run_graph(
             status=status,
             gates=_gates(state),
             agent_specs=_specs(state),
+            # The run's own pipeline, if it has one. Recorded so the UI can show what a
+            # finished run was actually configured to do — `agent_specs` alone stopped
+            # describing that once the order and the instructions became yours to set.
+            pipeline=state.get("pipeline"),
             max_parallel=state.get("max_parallel"),
         )
 
@@ -356,10 +385,19 @@ def build_run_graph(
         """Advance one item's child thread by whatever step it is actually due."""
         item_id = item["item_id"]
         thread_id = f"{state['run_id']}::{item_id}"
-        cfg = {"configurable": {"thread_id": thread_id}}
-        snapshot = child.get_state(cfg)
+        snapshot = child.get_state({"configurable": {"thread_id": thread_id}})
         pending = _pending(snapshot)
         values = dict(snapshot.values or {})
+
+        # LangGraph's default recursion limit is 25 super-steps, which the four-stage
+        # pipeline fits inside only just. A longer pipeline, or more rounds, would die
+        # with GraphRecursionError — recorded as a *failed* item — instead of pausing at
+        # the exhausted-loop gate that exists to ask about exactly this.
+        stages = pipe.parse(values.get("pipeline") or item_pipeline(state, item))
+        cfg = {
+            "configurable": {"thread_id": thread_id},
+            "recursion_limit": pipe.recursion_limit(stages, state.get("max_iterations")),
+        }
 
         if pending and item_id in decisions:
             child.invoke(Command(resume=decisions[item_id]), cfg)

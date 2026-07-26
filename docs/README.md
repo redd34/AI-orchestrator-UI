@@ -11,6 +11,7 @@ Start wherever matches what you're doing.
 | Understand streamed agent output, or the TUI that was not built | [`specs/2026-07-25-tui-design.md`](specs/2026-07-25-tui-design.md) |
 | Pick up unfinished implementation work | [`superpowers/plans/2026-07-25-agent-orchestra.md`](superpowers/plans/2026-07-25-agent-orchestra.md) |
 | See how the web UI was built | [`superpowers/plans/2026-07-25-web-ui.md`](superpowers/plans/2026-07-25-web-ui.md) |
+| Build a custom pipeline, or add a template | [`ARCHITECTURE.md`](ARCHITECTURE.md) for the model, then `orchestra pipelines` and `src/orchestra/templates.py` |
 | Work on this repo as an agent | [`../AGENTS.md`](../AGENTS.md) |
 
 ## How these differ

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
@@ -10,6 +11,7 @@ from typer.testing import CliRunner
 from orchestra import cli
 from orchestra.runners.base import StubRunner
 from orchestra.store import Store
+from orchestra.templates import template
 
 cli_runner = CliRunner()
 
@@ -536,7 +538,7 @@ def test_reset_keeps_the_run_its_registry_row_and_its_artifacts(
     repo, tmp_path, db, stub, items_file
 ):
     run_id = _paused_run(repo, tmp_path, stub, items_file)
-    artifact = tmp_path / "runs" / run_id / "item-1" / "investigation.v1.md"
+    artifact = tmp_path / "runs" / run_id / "item-1" / "investigate.v1.md"
     assert artifact.exists(), "the run should have written an investigation artifact"
 
     _ok(_invoke("reset", run_id, "--yes"))
@@ -926,3 +928,214 @@ def test_a_missing_repo_everywhere_is_a_clear_error(tmp_path, db, items_file, pr
     result = _invoke("run", "--items", str(items_file))
     assert result.exit_code != 0
     assert "--repo" in result.output
+
+
+# ---------------------------------------------------------------------------
+# pipelines from the command line
+# ---------------------------------------------------------------------------
+
+
+def test_pipelines_lists_every_template_with_its_shape():
+    output = _ok(_invoke("pipelines"))
+    from orchestra.templates import TEMPLATES
+
+    for name in TEMPLATES:
+        assert name in output
+    # The shape, not only the name: what a template *is* is the order and the staffing.
+    assert "investigate(claude) → investigation_review(codex)⇄" in output
+    assert "reviews implement" in output
+    assert "gate:final" in output
+    # And the per-stage ask, which is the reason two stages can share a role.
+    assert "ask: Write ONLY the tests" in output
+
+
+def test_pipelines_prints_one_template_as_json_to_edit():
+    """`orchestra pipelines tdd > mine.json`, edit, `--pipeline mine.json` — the round
+    trip is the point of a template."""
+    output = _ok(_invoke("pipelines", "tdd"))
+    stages = json.loads(output)
+    assert [s["id"] for s in stages] == [
+        "investigate",
+        "investigation_review",
+        "write_tests",
+        "implement",
+        "code_review",
+    ]
+    # Round-trips: what it printed is accepted back.
+    from orchestra import pipeline as pipe
+
+    assert pipe.validate(stages)
+
+
+def test_pipelines_rejects_an_unknown_name():
+    result = _invoke("pipelines", "nope")
+    assert result.exit_code != 0
+    assert "unknown pipeline template" in result.output
+
+
+def test_run_accepts_a_template_name_for_pipeline(repo, tmp_path, db, stub, items_file):
+    stub.responses.extend([REPORT, APPROVE])
+    output = _ok(_start(repo, tmp_path, items_file, "--pipeline", "quick", "--gates", ""))
+    run_id = _run_id(output)
+    # Two stages, so two calls — the investigation never happened.
+    assert stub.call_count == 2
+    item_dir = tmp_path / "runs" / run_id / "item-1"
+    assert (item_dir / "implement.v1.md").exists()
+    assert not (item_dir / "investigate.v1.md").exists()
+
+
+def test_run_accepts_a_pipeline_file(repo, tmp_path, db, stub, items_file):
+    pipeline = tmp_path / "mine.json"
+    pipeline.write_text(
+        json.dumps(
+            [
+                {
+                    "id": "build",
+                    "role": "implement",
+                    "writes": True,
+                    "agent": {"vendor": "stub", "sandbox": "workspace-write"},
+                    "instruction": "only the parser",
+                },
+                {
+                    "id": "check",
+                    "role": "code_review",
+                    "reviews": "build",
+                    "agent": {"vendor": "stub"},
+                },
+            ]
+        )
+    )
+    stub.responses.extend([REPORT, APPROVE])
+    output = _ok(_start(repo, tmp_path, items_file, "--pipeline", str(pipeline), "--gates", ""))
+    run_id = _run_id(output)
+    item_dir = tmp_path / "runs" / run_id / "item-1"
+    assert (item_dir / "build.v1.md").exists()
+    assert (item_dir / "check.v1.json").exists()
+    # StubRunner does not tee the prompt to disk the way a real runner does, so the
+    # recorded bundle is where the instruction is observable from here.
+    assert "only the parser" in stub.calls[0].bundle.user
+
+
+def test_run_accepts_the_shape_the_ui_exports(repo, tmp_path, db, stub, items_file):
+    """ "Save this pipeline" produces {name, title, stages}; a file of stages also works."""
+    pipeline = tmp_path / "exported.json"
+    pipeline.write_text(json.dumps({"name": "mine", "stages": template("quick")}))
+    stub.responses.extend([REPORT, APPROVE])
+    _ok(_start(repo, tmp_path, items_file, "--pipeline", str(pipeline), "--gates", ""))
+    assert stub.call_count == 2
+
+
+def test_run_rejects_a_pipeline_that_is_neither_a_template_nor_a_file(repo, tmp_path, items_file):
+    result = _start(repo, tmp_path, items_file, "--pipeline", "not-a-thing")
+    assert result.exit_code != 0
+    assert "neither a template name" in result.output
+
+
+def test_run_rejects_a_broken_pipeline_file_before_spawning_anything(
+    repo, tmp_path, db, stub, items_file
+):
+    pipeline = tmp_path / "broken.json"
+    pipeline.write_text(
+        json.dumps(
+            [
+                {
+                    "id": "early",
+                    "role": "code_review",
+                    "reviews": "late",
+                    "agent": {"vendor": "stub"},
+                },
+                {
+                    "id": "late",
+                    "role": "implement",
+                    "writes": True,
+                    "agent": {"vendor": "stub", "sandbox": "workspace-write"},
+                },
+            ]
+        )
+    )
+    result = _start(repo, tmp_path, items_file, "--pipeline", str(pipeline))
+    assert result.exit_code != 0
+    assert "runs after it" in result.output
+    assert stub.call_count == 0
+
+
+def test_a_config_file_can_name_the_pipeline(repo, tmp_path, db, stub, items_file, monkeypatch):
+    config = tmp_path / "orchestra.toml"
+    config.write_text('[defaults]\npipeline = "quick"\ngates = []\n')
+    stub.responses.extend([REPORT, APPROVE])
+    _ok(_start(repo, tmp_path, items_file, "--config", str(config)))
+    assert stub.call_count == 2
+
+
+def test_a_config_file_can_carry_the_pipeline_inline(repo, tmp_path, db, stub, items_file):
+    config = tmp_path / "orchestra.toml"
+    config.write_text(
+        "[defaults]\ngates = []\n\n"
+        '[[pipeline]]\nid = "build"\nrole = "implement"\nwrites = true\n'
+        'agent = { vendor = "stub", sandbox = "workspace-write" }\n\n'
+        '[[pipeline]]\nid = "check"\nrole = "code_review"\nreviews = "build"\n'
+        'agent = { vendor = "stub" }\n'
+    )
+    stub.responses.extend([REPORT, APPROVE])
+    output = _ok(_start(repo, tmp_path, items_file, "--config", str(config)))
+    run_id = _run_id(output)
+    assert (tmp_path / "runs" / run_id / "item-1" / "build.v1.md").exists()
+
+
+def test_the_flag_beats_the_config_file(repo, tmp_path, db, stub, items_file):
+    config = tmp_path / "orchestra.toml"
+    config.write_text('[defaults]\npipeline = "standard"\ngates = []\n')
+    stub.responses.extend([REPORT, APPROVE])
+    _ok(_start(repo, tmp_path, items_file, "--config", str(config), "--pipeline", "quick"))
+    assert stub.call_count == 2, "the config's four-stage pipeline won over the flag"
+
+
+def test_each_item_can_have_its_own_pipeline(repo, tmp_path, db, stub):
+    """The feature the whole thing is for: one run, two shapes.
+
+    A doc fix goes through two stages while a migration goes through four, staffed
+    differently, without launching two runs.
+    """
+    items = tmp_path / "items.json"
+    items.write_text(
+        json.dumps(
+            [
+                {
+                    "item_id": "quick-one",
+                    "title": "bump the version",
+                    "pipeline": [
+                        {
+                            "id": "build",
+                            "role": "implement",
+                            "writes": True,
+                            "agent": {"vendor": "stub", "sandbox": "workspace-write"},
+                        }
+                    ],
+                },
+                {"item_id": "careful-one", "title": "rework the parser"},
+            ]
+        )
+    )
+    stub.responses.extend([REPORT, REPORT, APPROVE, REPORT, APPROVE])
+    output = _ok(
+        _invoke(
+            "run",
+            "--repo",
+            str(repo),
+            "--items",
+            str(items),
+            "--runs-root",
+            str(tmp_path / "runs"),
+            "--gates",
+            "",
+        )
+    )
+    run_id = _run_id(output)
+    runs = tmp_path / "runs" / run_id
+    # One stage for the first item...
+    assert (runs / "quick-one" / "build.v1.md").exists()
+    assert not (runs / "quick-one" / "investigate.v1.md").exists()
+    # ...and the run's default four for the second.
+    assert (runs / "careful-one" / "investigate.v1.md").exists()
+    assert (runs / "careful-one" / "code_review.v1.json").exists()
+    assert stub.call_count == 5

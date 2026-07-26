@@ -1,8 +1,9 @@
 # House rules
 
 You are working on **agent-orchestra**, a LangGraph orchestrator that drives software work
-items through an investigate ⇄ review loop, then an implement ⇄ code-review loop, using
-Claude Code and Codex CLIs as interchangeable agents.
+items through a **pipeline** — an ordered list of stages you configure, each staffed by a
+Claude Code, Codex or Cursor CLI and asked for a specific part of the job. The
+investigate ⇄ review, implement ⇄ code-review shape is the *default* pipeline, not the design.
 
 ## Read first
 
@@ -11,7 +12,9 @@ Claude Code and Codex CLIs as interchangeable agents.
 2. `docs/superpowers/plans/2026-07-25-agent-orchestra.md` — the implementation plan. Find your
    task, read its **Files** and **Interfaces** blocks, and the per-wave "as built" sections
    (they supersede earlier code blocks where they differ).
-3. `src/orchestra/schemas.py` — every shared type. This is the contract.
+3. `src/orchestra/schemas.py` — every shared type, `Stage` included. This is the contract.
+4. `src/orchestra/pipeline.py` — what a list of stages *means*. Read it before touching
+   `work_item.py`; most questions you would ask of the graph are answered here instead.
 
 Also available: `docs/DECISIONS.md` (why things are this way — read before overturning something
 that looks arbitrary), `docs/TROUBLESHOOTING.md` (symptom-first; every entry is a failure that
@@ -43,6 +46,14 @@ These come from how LangGraph actually behaves and are the four ways this codeba
    `Command` goto causes *both* targets to execute.
 4. **Any list field written by parallel branches needs a reducer** (`Annotated[list, operator.add]`).
    Without one the last write silently wins.
+
+And two that come from the pipeline being data:
+
+5. **A router cannot write state.** A node computes where it is going into `next_node` and the
+   router reads it back. Do not try to advance the cursor from a routing function.
+6. **Shape questions belong in `pipeline.py`, not in a node.** If it can be answered by looking
+   at the stage list — which stage is next, what the artifact is called, whose counter this is —
+   it goes there, and it gets a test that never compiles a graph.
 
 ## Testing
 

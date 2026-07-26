@@ -262,6 +262,7 @@ def test_all_declared_columns_exist(store):
         "status",
         "gates",
         "agent_specs",
+        "pipeline",
         "max_parallel",
     }
     assert set(store.list_items("r1")[0]) == {
@@ -272,6 +273,8 @@ def test_all_declared_columns_exist(store):
         "description",
         "status",
         "phase",
+        "stage",
+        "pipeline",
         "iteration",
         "worktree_path",
         "branch",

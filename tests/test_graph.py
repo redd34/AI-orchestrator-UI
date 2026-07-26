@@ -471,14 +471,19 @@ def test_a_more_grant_survives_a_later_parent_replay(repo, tmp_path):
     with pytest.raises(RunnerError):
         graph.invoke({"resume_decisions": {"i1": {"decision": "more", "extra": 2}}}, cfg)
     mid = _child_values(saver, "r1", "i1")
-    assert mid["max_iterations"] == 3
+    # The grant lives in `extra_iterations`, keyed by the loop it was made for, precisely
+    # so the parent re-sending `max_iterations` cannot revoke it.
+    assert mid["extra_iterations"] == {"investigate": 2}
     assert stub.call_count == 3
 
-    stub.responses.extend([REPORT, APPROVE, REPORT, APPROVE])
+    # Re-entry picks up at the *reviewer*, because investigation v2 was written and never
+    # judged: replaying the investigator instead would throw that report away and pay for
+    # it a second time.
+    stub.responses.extend([APPROVE, REPORT, APPROVE])
     done = graph.invoke({}, cfg)
     values = _child_values(saver, "r1", "i1")
-    assert values["max_iterations"] == 3, "the parent revoked the granted iterations"
-    assert values["investigation_iteration"] == 3
+    assert values["extra_iterations"] == {"investigate": 2}, "the parent revoked the grant"
+    assert values["investigation_iteration"] == 2
     assert values["status"] == "done"
     assert done["results"][-1]["status"] == "done"
 

@@ -8,15 +8,29 @@ and [`DECISIONS.md`](DECISIONS.md).
 
 ## The mental model
 
-A **work item** is a unit of software work. Each one is driven through two loops:
+A **work item** is a unit of software work, and a **pipeline** is the ordered list of stages
+it is driven through. The pipeline is data, not topology:
+
+```
+pipeline = [stage, stage, stage, …]      run in order
+stage.reviews = "<earlier stage id>"     makes it a reviewer of that stage
+                                         rejection → back to that stage; approval → carry on
+```
+
+The four-role shape the project started with is exactly `pipeline.default_pipeline()`:
 
 ```
 investigate  ⇄  investigation_review      until the plan is sound
 implement    ⇄  code_review               until the change is sound
 ```
 
-Both loops are mechanical: the reviewer returns a structured `Verdict`, and the loop exits
-only when `approved and not blocking`. Human gates sit between the phases.
+Nothing downstream special-cases it. A pipeline of six stages across three vendors takes the
+same code path, which is the whole design: there is one node that calls an agent, and which
+agent, on which prompt, asked for what, and where the item goes next are all read out of the
+stage.
+
+Review loops are mechanical: the reviewer returns a structured `Verdict`, and the loop exits
+only when `approved and not blocking`. Human gates are stage properties, armed per run.
 
 The point of the project is that **the agents doing this work are separate CLI processes from
 different vendors.** Claude Code implements, Codex reviews. That separation is what makes the
@@ -24,20 +38,70 @@ review meaningful — Codex reads the artifact on disk cold, not Claude's summar
 
 ---
 
-## Three concepts, deliberately separate
+## Four concepts, deliberately separate
 
 | Concept | What it is | Where it lives |
 |---|---|---|
-| **Role** | `investigate`, `investigation_review`, `implement`, `code_review`. A prompt plus an output contract. Knows nothing about vendors. | `prompts/*.md` |
-| **AgentSpec** | Which vendor/model/effort/sandbox fulfils a role *right now*. | Graph state — editable per run |
+| **Role** | A prompt file. `investigate`, `investigation_review`, `implement`, `code_review` ship; `ORCHESTRA_PROMPTS` adds yours. Knows nothing about vendors. | `prompts/*.md` |
+| **AgentSpec** | Which vendor/model/effort/sandbox fulfils a stage. | Inside the stage |
+| **Stage** | One step: an id, a role, an agent, an `instruction`, optionally what it `reviews` and a `gate`. | `schemas.py`, graph state |
 | **Runner** | Turns an AgentSpec + prompt + cwd into a subprocess and parses the result. | `runners/*.py` |
 
-Recasting `code_review` from Claude to Codex is a state edit, not a code change:
+Recasting `code_review` from Claude to Codex is a state edit, not a code change — either
+through `agent_specs`, which the default pipeline is built from:
 
 ```python
 {"code_review": {"vendor": "codex", "model": "gpt-5.6-sol",
                  "effort": "xhigh", "sandbox": "read-only"}}
 ```
+
+…or by writing the stage directly, which is also how you ask it for a *part* of the job:
+
+```python
+{"id": "security_review", "role": "code_review", "reviews": "implement",
+ "gate": "final", "agent": {"vendor": "cursor", "effort": "xhigh"},
+ "instruction": "Security and data handling only. Block only on something exploitable."}
+```
+
+### Pipeline resolution and validation (`pipeline.py`)
+
+`pipeline.py` is pure — no LangGraph, no subprocesses, no filesystem. Every question about
+*shape* is a question about a list, and keeping them here is what makes them testable without
+compiling a graph.
+
+Resolution, most specific first: **the item's own pipeline → the run's → the default built
+from `agent_specs`**. It happens **once**, in the parent, on an item's first pass, and the
+result is stored on the child's thread: the cursor indexes the list the item started with, so
+a pipeline edited between passes must not change what a half-finished item is doing.
+
+Validation runs at the command, at the launch form, and on every keystroke in the builder.
+Each rule is a mistake that would otherwise cost a real agent call before showing itself:
+
+- a reviewer pointed **forwards** would send work back to a stage that has not run — it never
+  converges
+- a **duplicate id** makes two stages overwrite each other's artifacts
+- a reviewer **of a reviewer** has no producer to send work back to
+- a **writer under `read-only`** cannot create a file: an empty diff, and a reviewer rejecting
+  every round for work that never happened
+- a **role with no prompt file** dies on its first call
+
+There is deliberately no "at least one producer" rule: the four above already guarantee one,
+so a fifth check would be an unreachable branch. `tests/test_pipeline.py` pins that reasoning
+instead of the branch.
+
+`default_pipeline` is the one place that *upgrades* a sandbox rather than rejecting it.
+Staffing a role replaces its whole spec — `{"implement": {"vendor": "codex"}}` from the launch
+form carries no sandbox at all — and `writes` there is orchestra's own claim about the stage,
+so orchestra owns the sandbox that makes it true. In an authored pipeline the sandbox is a
+field you set, and the contradiction is an error.
+
+### Iterations belong to a loop, not a stage
+
+The counter is keyed by the **producer's** id; a reviewer reads its target's counter rather
+than owning one. That is what pairs `implement.v2.md` with `code_review.v2.json`, what makes
+two reviewers of one producer share a round, and why granting `more` at an exhausted loop
+raises one number. The grant lands in `extra_iterations`, keyed the same way, so the parent
+re-sending the run's `max_iterations` can never silently revoke it.
 
 ### The runner seam
 
@@ -88,41 +152,72 @@ table unreachable, which silently gave every `xhigh` reviewer 600s instead of 12
 
 ### Child graph — one work item (`work_item.py`)
 
+Six nodes, regardless of how many stages the pipeline has:
+
 ```
-setup_worktree
-     │  (re-entry router: a replayed thread lands back where it was)
-     ▼
-┌─► investigate ──► investigation_review ─┐
-│                                         │ not advancing, iter < max
-└─────────────────────────────────────────┘
-     │ advances                            │ iter >= max
-     ▼                                     ▼
-gate_investigation ⏸              exhausted_investigation ⏸
-     │                                     │ accept / more / abort
-     ▼                                     │
-┌─► implement ──► code_review ─────────────┤
-│                                          │
-└──────────────────────────────────────────┘
-     │ advances                  │ iter >= max
-     ▼                           ▼
-gate_final ⏸            exhausted_implementation ⏸
-     │
-     ▼
-finalize
+setup_worktree ──► run_stage ◄──────────────────┐
+   (re-entry:        │  │  │  │                 │
+    a replayed       │  │  │  └─► gate ⏸ ───────┤  approve → next stage
+    thread lands     │  │  │                    │
+    back where       │  │  └────► exhausted ⏸ ──┤  more → the producer
+    it was)          │  │                       │  accept → past the whole loop
+                     │  └───────► killed ⏸ ─────┘  retry → this stage
+                     │                              skip → past the whole loop
+                     └──► finalize ──► END
 ```
+
+`run_stage` is the only node that spends money. It reads `pipeline[cursor]`, calls that
+stage's agent, writes the artifact its kind implies (a `Verdict` for a reviewer, a report for a
+producer, plus a captured diff for a writer), and then decides where the item goes:
+
+| Situation | Goes to |
+|---|---|
+| the call failed *and* a kill marker named it | `killed` |
+| a reviewer rejected, rounds left | the stage it `reviews` |
+| a reviewer rejected, rounds spent | `exhausted` |
+| otherwise, and this stage's gate is armed | `gate` |
+| otherwise | the next stage, or `finalize` |
+
+**Routers cannot write state**, so every node computes where it is going, stores it in
+`next_node` (with `cursor`), and the router reads it back. That is not only plumbing: it makes
+re-entry after a replay the same lookup. The previous version reconstructed the position from
+four counters and got it wrong twice — and got it wrong a third time here, until the corrected
+version resumed at the *reviewer* holding an unjudged report rather than re-paying for the
+report it already had.
 
 Each work item is **its own thread** with its own checkpoint history, so it is independently
 resumable, forkable, killable and re-runnable. Gates never collide between items.
 
-Two paths are not in the diagram. A **killed** agent routes to `killed_investigation` or
-`killed_implementation` — interrupt nodes offering **retry / skip / abort** — instead of
-looping. What distinguishes a kill from an ordinary failure is the pair of a `control.json`
-marker in the item directory *and* a call that actually failed: the node consumes the marker
-only on failure, so a timeout or a crash with no marker still costs one normal loop iteration,
-and a marker left behind by an agent that finished anyway is harmless. Choosing `skip` at a
-phase still honours whatever gate is configured for it. Separately, an item with
-`skip_investigation` set enters at `implement` after `setup_worktree`: it never investigates,
-and its investigation gate never fires.
+**"Past the whole loop" is load-bearing.** `skip` at a killed stage, and `accept` at an
+exhausted one, both move past every stage of that producer's loop — not merely past the stage
+that happened to be running, which drops the item straight back into the reviewer it was just
+released from, reviewing an artifact that was never rewritten. `skip` still honours the gate at
+the end of that loop; `accept` deliberately does not, because the human deciding here would
+only be asked the same question again.
+
+What distinguishes a kill from an ordinary failure is the pair of a `control.json` marker in
+the item directory *and* a call that actually failed: the node consumes the marker only on
+failure, so a timeout or a crash with no marker still costs one normal loop iteration, and a
+marker left behind by an agent that finished anyway is harmless. The marker is scoped to the
+**stage**, because a pipeline may run one role twice and `role` stopped identifying an
+invocation then; an unscoped marker, or one naming only a role, is still honoured.
+
+**The `killed` pause has a second cause, and says which.** A failed call is normally absorbed by
+the reviewer turning it into a rejecting verdict — which costs one round and nothing else. A
+producer that *no stage reviews* has nothing to do that, so it pauses too, with `reason:
+"failed"` rather than `"killed"` and the same retry / skip / abort. Without it the item advances
+on an artifact reading `(no output — runner error: …)`, reaches `finalize`, and reports `done` —
+the exact class of bug `_run_status` exists to prevent. The default pipeline never reaches this:
+both its producers have reviewers.
+
+`skip_investigation` on an item is now shorthand: the default pipeline with its two
+investigation stages dropped.
+
+**The recursion limit is computed from the pipeline** (`pipeline.recursion_limit`, applied by
+the parent). LangGraph's default is 25 super-steps, which four stages at three rounds fits
+inside only just. A six-stage pipeline at five rounds does not, and it would have died with
+`GraphRecursionError` — recorded as a *failed* item — instead of pausing at the exhausted-loop
+gate that exists to ask about exactly that.
 
 ### Parent graph — a run (`graph.py`)
 
@@ -190,23 +285,31 @@ runs/<run_id>/
                                  opposed to the advertisement
   run.pid                        pid of the process driving this run, removed when the pass
                                  ends; `cli.pid_alive()` is the liveness probe
+  pipeline.json                  the stage list the web UI launched with, kept beside the
+                                 artifacts it produced
   <item_id>/
     worktree/                    git worktree on branch orchestra/<run_id>/<item_id>
-    investigation.v1.md          review.v1.json
-    investigation.v2.md          review.v2.json      ← v1 is never overwritten
-    implementation.v1.md         code_review.v1.json
-    diff.v1.patch
+    investigate.v1.md            investigation_review.v1.json
+    investigate.v2.md            investigation_review.v2.json   ← v1 is never overwritten
+    implement.v1.md              code_review.v1.json
+    implement.diff.v1.patch
     control.json                 a kill marker, naming the invocation it aimed at:
-                                 {"action": "interrupt", "role", "iteration", "pid"}
+                                 {"action": "interrupt", "stage", "role", "iteration", "pid"}
     logs/
       implement.v1.log           the agent's stdout, teed as it arrives
       implement.v1.prompt.md     the exact rendered prompt
-      implement.v1.meta.json     role, iteration, vendor, model, effort, sandbox, pid, argv,
-                                 started_at, finished_at, exit_code
+      implement.v1.meta.json     stage, role, reviews, iteration, vendor, model, effort,
+                                 sandbox, pid, argv, started_at, finished_at, exit_code
 ```
 
+Every name is the **stage id**, not the role. A pipeline may run `implement` twice with
+different briefs (`write_tests`, then `implement`), so a role-named artifact would have one
+stage overwriting the other's, and `(role, iteration)` stopped being a unique key for anything
+— including the UI's artifact lookup, which now matches on stage.
+
 Versioning per iteration is what lets you read `v1 → v2 → v3` and see exactly where a loop
-drifted. It is also what the web UI renders.
+drifted. It is also what the web UI renders. The version is the *loop's*: a reviewer shares the
+counter of the stage it reviews.
 
 The `logs/` triplet is what makes a run watchable. `BaseRunner.run()` uses `Popen` and tees
 stdout to the `.log` as it arrives; `.meta.json` is written **twice** — once on spawn with null
@@ -281,6 +384,8 @@ the CLI and the page interchangeably.
 | Endpoint | Does |
 |---|---|
 | `GET /` | The page |
+| `GET /api/vocabulary` | Vendors, efforts, sandboxes, roles, gates, templates, the default pipeline — read off the `Literal`s in `schemas.py` |
+| `POST /api/pipeline/validate` | Check a pipeline without launching. Called per keystroke by the builder, so a broken one is a 200 with `ok: false`, never a 500 |
 | `GET /api/runs` | Every run and its status, from the registry |
 | `GET /api/runs/{run_id}` | One run: its items, and the invocation tree discovered from disk |
 | `GET /api/runs/{run_id}/pending` | What the run and its items are interrupted on |
@@ -315,8 +420,19 @@ meta mtime — deliberately *not* the logs, whose every append would bust it, an
 the browser over `/api/tail` — so an unchanged ~21KB body becomes a 304.
 
 The invocation tree is discovered from the `logs/` directory rather than derived from a known
-pipeline shape, so it assumes nothing about which roles exist. The launch form is the one place
-that still names the default four roles.
+pipeline shape, so it assumes nothing about which stages exist.
+
+The launch form used to be the one place that named the default four roles. It now holds no
+vocabulary of its own at all: vendors, efforts, sandboxes, roles, gate names and templates all
+come from `/api/vocabulary`, which reads them off the `Literal`s in `schemas.py`. A second copy
+in the page is a copy that goes stale the moment a vendor is added, which is precisely what the
+old form did.
+
+In the builder, `state.stages` is the single source of truth rather than the DOM. Reordering a
+stage has to carry its instruction, its staffing and its `reviews` target with it, and reading
+those back out of inputs at submit time is how that goes wrong. Handlers therefore *ask* for a
+re-render rather than doing one: replacing the stage list blurs whatever input the user is in,
+and a blur can re-enter the `change` handler that asked — which throws inside `replaceChildren`.
 
 It binds `127.0.0.1`, is single-user and has no authentication. Do not expose it.
 
@@ -341,9 +457,40 @@ Three layers concatenated into `PromptBundle.system`:
 2. `<role>.md` — the role
 3. `prompt_overrides[role]` from state — a per-run tweak, editable in Studio
 
+And one in `PromptBundle.user`, after the role's task section and **before** the output
+contract: the stage's `instruction`. It goes there rather than into the system prompt because
+it is task-specific rather than a house rule, and because the end of the user message is the
+last thing an agent reads before it starts — the one place a specific ask cannot get buried
+under two screens of rules. It is templated like everything else, so an instruction can name
+`{{ paths.out }}` or `{{ item.title }}`.
+
 Output contracts are appended **programmatically from `schemas.py`**, never hand-written into
 the markdown, so they cannot drift from the `Verdict` model. A test iterates
 `Verdict.model_fields` to enforce that.
+
+Which contract a stage gets is decided by its `reviews` field, passed to `render` as
+`reviewer=`. It defaults to "is this one of the two packaged review roles", which is how the
+four shipped roles have always behaved — but a stage answering from its own configuration is
+what lets a `security_review.md` of your own get the `Verdict` contract without this module
+keeping a list of every role anybody might invent.
+
+### What the prompt context names
+
+`_ctx` builds `paths` for the stage that is running. Two entries are *named* rather than
+positional, because the packaged prompts ask for "the plan" and "the change under review", and
+in a custom pipeline those are whichever stages produced them:
+
+| Key | Is |
+|---|---|
+| `paths.out` | where this stage's output will be saved |
+| `paths.prior` | this stage's own previous artifact, so a rejected agent revises rather than re-deriving. Empty on round 1 |
+| `paths.investigation` | the newest artifact of the newest `investigate`-role stage, or `""` |
+| `paths.diff` | the newest captured diff |
+| `paths.inputs` | the general form: every stage's newest artifact, keyed by stage id |
+
+`implement.md` and `code_review.md` branch on `paths.investigation` being empty, which is what a
+pipeline with no investigation stage produces — rather than pointing an agent at a file that was
+never going to exist.
 
 Files are **hot-read on every render**, so a prompt can be edited between loop iterations while
 `langgraph dev` stays up. `resolve_prompt_file` prefers `<role>.<vendor>.md` when present,
@@ -391,7 +538,9 @@ round: each iteration looks like progress and it never terminates. Three things 
 
 | Module | Responsibility | Status |
 |---|---|---|
-| `schemas.py` | Every shared type. The contract. | ✅ |
+| `schemas.py` | Every shared type, `Stage` included. The contract. | ✅ |
+| `pipeline.py` | Pipeline resolution, validation, naming, counters, routing rules. Pure. | ✅ |
+| `templates.py` | The shipped pipeline templates, and the launch form's starting points | ✅ |
 | `runners/base.py` | `BaseRunner`, JSON extraction, `StubRunner` | ✅ |
 | `runners/codex.py`, `runners/claude_code.py` | Per-vendor argv | ✅ |
 | `runners/cursor.py` | Per-vendor argv for `cursor-agent` | ⚠️ unverified |
@@ -399,13 +548,22 @@ round: each iteration looks like progress and it never terminates. Three things 
 | `store.py` | Run registry (upsert-only, plus `delete_run`) | ✅ |
 | `prompts/` | Role prompts + Jinja loader + `ORCHESTRA_PROMPTS` search path | ✅ |
 | `config.py` | `orchestra.toml` / `~/.orchestra/config.toml`: layering and validation only | ✅ |
-| `work_item.py` | Child graph: the two loops | ✅ |
-| `graph.py` | Parent graph: router, master, spawn | ✅ |
-| `cli.py` | `orchestra run / runs / show / resume / reset / rm / serve` | ✅ |
+| `work_item.py` | Child graph: one generic stage executor and three pauses | ✅ |
+| `graph.py` | Parent graph: router, master, spawn, per-item pipeline resolution | ✅ |
+| `cli.py` | `orchestra run / runs / show / resume / reset / rm / pipelines / serve` | ✅ |
 | `server.py` | `orchestra serve`: HTTP + SSE over the runs directory | ✅ |
-| `static/` | `index.html`, `app.css`, `app.js` — the page, no build step | ✅ |
+| `static/` | `index.html`, `app.css`, `app.js` — the page and the builder, no build step | ✅ |
 | `studio.py` | Zero-parameter graph factories for `langgraph dev` | ✅ |
 | `langgraph.json` | Studio wiring | ✅ |
+
+`pipeline.py` and `work_item.py` are split on a hard line: `pipeline.py` decides *what a list
+of stages means* and `work_item.py` does the LangGraph. Anything that can be answered by
+looking at the list belongs in the former, and is tested without compiling a graph.
+
+Registry columns for the pipeline and the current stage are added by **`ALTER TABLE` as well as
+`CREATE`**. `CREATE TABLE IF NOT EXISTS` is a no-op against a database that already has the
+table, so without the ALTER every registry created before pipelines existed would fail on
+`upsert_run(pipeline=…)` with "no such column".
 
 `config.py` deliberately validates nothing about agent specs — that is `AgentSpec`'s job, and
 the CLI already runs every merged spec through it so a typo fails at the command rather than

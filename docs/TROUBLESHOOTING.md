@@ -11,22 +11,27 @@ Every run leaves a versioned trail:
 
 ```
 runs/<run_id>/<item_id>/
-  investigation.v1.md   →  review.v1.json
-  investigation.v2.md   →  review.v2.json
-  diff.v1.patch         →  code_review.v1.json
+  investigate.v1.md         →  investigation_review.v1.json
+  investigate.v2.md         →  investigation_review.v2.json
+  implement.v1.md
+  implement.diff.v1.patch   →  code_review.v1.json
   worktree/
 ```
 
-Read them **in that order** and stop at the first one that looks wrong. Whichever artifact
+Artifacts are named after the **stage id**, so a custom pipeline's names are the ones you gave
+it. Those above are the default pipeline's; `orchestra show RUN_ID`, or the chip strip in the
+web UI, tells you a run's actual stage order.
+
+Read them **in pipeline order** and stop at the first one that looks wrong. Whichever artifact
 stops matching its contract identifies the component at fault:
 
 | First bad artifact | Look at |
 |---|---|
-| `investigation.vN.md` missing or empty | the `investigate` runner, or the CLI itself (auth, timeout) |
-| `investigation.vN.md` present but vague | `prompts/investigate.md` |
-| `review.vN.json` missing | the reviewer runner |
-| `review.vN.json` present but nonsense | `prompts/investigation_review.md` |
-| `diff.vN.patch` empty | the implementer did nothing, or `capture_diff` |
+| a producer's `<stage>.vN.md` missing or empty | that stage's runner, or the CLI itself (auth, timeout) |
+| a producer's `<stage>.vN.md` present but vague | `prompts/<role>.md`, and the stage's `instruction` |
+| a reviewer's `<stage>.vN.json` missing | the reviewer runner |
+| a reviewer's `<stage>.vN.json` present but nonsense | `prompts/<role>.md`, and whether the stage really has a `reviews` target |
+| `<stage>.diff.vN.patch` empty | the stage did nothing, `writes` is false, its sandbox is read-only, or `capture_diff` |
 | verdicts never approve | see "A loop won't converge" below |
 
 Because artifacts are versioned and never overwritten, comparing `v1 → v2 → v3` shows where a
@@ -145,7 +150,7 @@ To resume, pass `Command(resume=<decision>)` with the same `thread_id`. Also: ne
 Symptoms: `investigation_iteration` or `implementation_iteration` climbs to `max_iterations` and
 you get a `loop_exhausted` interrupt.
 
-Read `review.v1.json` → `review.v2.json` → `review.v3.json` side by side and ask **whether the
+Read a reviewer's `v1 → v2 → v3` verdicts side by side and ask **whether the
 blocking items are the same ones**:
 
 - **Same items, repeatedly** — the producer isn't addressing them. Look at whether
@@ -260,8 +265,8 @@ In precedence order, first match wins:
 | `aborted` | every item is terminal and every one of them aborted |
 | `blocked` | something is neither terminal nor pending — usually a spent loop |
 
-If you see `done` with an empty `diff.v1.patch`, the pipeline ran and the implementer did
-nothing: read `implementation.v1.md` and `code_review.v1.json` — a reviewer that approved an
+If you see `done` with an empty `<writer>.diff.v1.patch`, the pipeline ran and the writing
+stage did nothing: read its `<writer>.v1.md` and the verdict that accepted it — a reviewer that approved an
 empty change is a prompt problem, not a graph problem.
 
 ### An item fails, and every later pass re-reports the same failure without re-running it
@@ -311,3 +316,19 @@ tell the next agent it was rejected when it wasn't.
   `uv run pytest -m slow`.
 - **Import errors on `orchestra.*`** — `pythonpath = ["src"]` is set in `pyproject.toml`; run via
   `uv run` so the project venv is active.
+
+---
+
+## An item paused with "agent failed, nothing reviews it"
+
+Not a kill. A stage's call came back unusable — a crash, a timeout, a CLI that is not
+authenticated — and your pipeline has no stage whose `reviews` names it, so there is nothing to
+turn the failure into a rejecting verdict and spend a round on. The item pauses rather than
+carrying the failure forward, and offers **retry / skip / abort**.
+
+Read the stage's own artifact first: it will contain `(no output — runner error: …)` with the
+actual reason. Then `logs/<stage>.v<n>.log` for whatever the CLI printed.
+
+If you would rather this cost a round than stop the item, give the stage a reviewer. If you
+would rather it never happen, that is what `--gates` and a reviewer are for; a single-stage
+pipeline has no safety net by construction.

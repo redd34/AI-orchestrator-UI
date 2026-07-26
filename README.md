@@ -1,10 +1,37 @@
 # agent-orchestra
 
-A local orchestrator that drives software work items to completion. Each item runs
-**investigate ⇄ investigation-review** until the plan is sound, then **implement ⇄ code-review**
-until the change is sound, with human gates between the phases. Claude Code and Codex are
-interchangeable agents behind a common runner seam, so the agent that reviews the work is a
-different process — usually a different vendor — from the agent that did it.
+One screen for your coding agents. Claude Code, Codex and Cursor are interchangeable
+processes behind a common runner seam, and **you decide the order they work in, per task,
+and what each one is asked for.**
+
+That order is a **pipeline**: a list of stages you write, not a shape baked into the code.
+
+```
+investigate(claude) → investigation_review(codex)⇄ → implement(claude) → code_review(codex)⇄
+```
+
+is the *default* pipeline, and nothing more special than that. So is this one, where the
+same prompt is asked twice for two different parts of the job:
+
+```
+write_tests(claude)  "Write ONLY the failing tests. No production code."
+implement(claude)    "The tests are the specification. Do not edit them."
+code_review(codex)⇄  reviews implement
+```
+
+and so is this one, where two vendors each hold a veto over the same diff:
+
+```
+implement(claude)
+correctness_review(codex)⇄   "Correctness and tests only."
+security_review(cursor)⇄     "Security and data handling only."
+```
+
+A `⇄` stage is a **reviewer**: it names an earlier stage, is asked for a structured
+`Verdict`, and a rejection sends the work back to that stage rather than forward. Any stage
+can pause for you. Every stage picks its own vendor, model, effort and sandbox.
+
+Build one in the web UI, or write the JSON — [Pipelines](#pipelines-the-order-is-yours).
 
 ## Setup
 
@@ -42,6 +69,8 @@ included:
 - `--prompt-overrides FILE` — a flat JSON object of `{role: "extra prompt text"}`, appended to
   that role's system prompt for this run only. Anything nested is rejected at the command,
   because the loader concatenates the value straight into the prompt.
+- `--pipeline NAME|FILE` — the stage list to drive every item through. See
+  [Pipelines](#pipelines-the-order-is-yours).
 - `--config FILE` — see [Configuration](#configuration).
 
 A default run **pauses**: at the investigation gate and again at the final gate, per item. It
@@ -54,6 +83,101 @@ uv run orchestra resume RUN_ID --item ITEM_ID --decision approve
 Only one process may drive a run at a time. `run` and `resume` take an `flock` on
 `runs/<id>/run.lock`; a second pass exits immediately with "already being driven by pid N"
 rather than queueing behind an agent that may work for an hour.
+
+## Pipelines: the order is yours
+
+A pipeline is an ordered list of **stages**. Each stage says who runs, on which prompt, and
+what you are asking that particular agent for:
+
+| Field | Means |
+|---|---|
+| `id` | Names the stage. Its artifacts are `<id>.v1.md`, its logs `logs/<id>.v1.log`. Must be unique. |
+| `role` | Which prompt file it runs — `investigate`, `investigation_review`, `implement`, `code_review`, or one of your own via `ORCHESTRA_PROMPTS`. |
+| `agent` | `{vendor, model, effort, sandbox}`. This is where `claude` / `codex` / `cursor` is chosen. |
+| `instruction` | **The specific part you are asking for.** Free text, reaching the agent as its own section immediately before the output contract. |
+| `reviews` | An earlier stage id. Makes this a reviewer: it is asked for a `Verdict`, and a rejection returns to that stage. Omit for a producer. |
+| `gate` | A gate name to pause at after this stage advances. It fires only if the run's `--gates` also lists the name. |
+| `writes` | Whether the stage edits the worktree. A writer's diff is captured after it runs. |
+| `max_iterations` | Overrides the run's value for this stage's loop only. |
+
+### Start from a template
+
+```bash
+uv run orchestra pipelines              # every template, with its shape and its asks
+uv run orchestra pipelines tdd          # one, as JSON, to edit
+uv run orchestra pipelines tdd > mine.json
+uv run orchestra run --repo . --goal "…" --pipeline mine.json
+uv run orchestra run --repo . --goal "…" --pipeline quick      # or just name one
+```
+
+| Template | Shape |
+|---|---|
+| `standard` | The default: plan, review, build, review. |
+| `quick` | `implement ⇄ code_review`. No plan, for work where a plan costs more than it saves. |
+| `plan-only` | Stops at an approved plan. Decide whether the work is worth doing before paying for it. |
+| `tdd` | Failing tests first, then an implementation told not to touch them. |
+| `two-reviewers` | One diff, reviewed by two vendors with different briefs. Either can send it back. |
+| `codex-builds` | The standard shape with the vendors swapped. |
+| `cursor-builds` | Cursor implements. Its runner's flags are unverified — expect to fix them. |
+
+### Or write one
+
+```json
+[
+  {"id": "investigate", "role": "investigate",
+   "agent": {"vendor": "claude", "effort": "high", "sandbox": "read-only"}},
+
+  {"id": "plan_review", "role": "investigation_review", "reviews": "investigate",
+   "gate": "investigation",
+   "agent": {"vendor": "codex", "model": "gpt-5.6-sol", "effort": "xhigh", "sandbox": "read-only"},
+   "instruction": "Check every file:line the plan cites actually says what it claims."},
+
+  {"id": "implement", "role": "implement", "writes": true,
+   "agent": {"vendor": "claude", "effort": "high", "sandbox": "workspace-write"}},
+
+  {"id": "code_review", "role": "code_review", "reviews": "implement", "gate": "final",
+   "agent": {"vendor": "codex", "model": "gpt-5.6-sol", "effort": "xhigh", "sandbox": "read-only"}}
+]
+```
+
+A pipeline is checked **before anything is spawned** — at the command, at the launch form, and
+as you type in the builder. A reviewer pointed at a stage that runs after it never converges;
+a duplicate id makes two stages overwrite each other's artifacts; a writer under `read-only`
+cannot create a file, so it produces an empty diff and a reviewer that rejects every round for
+work that never happened. All of those are errors you get in a second, not five minutes and
+one agent call later.
+
+### A different pipeline per task
+
+The reason the whole thing exists. `--items` takes JSON, and an item's own `pipeline` beats
+the run's:
+
+```json
+[
+  {"item_id": "bump", "title": "bump the pinned version",
+   "pipeline": [{"id": "build", "role": "implement", "writes": true,
+                 "agent": {"vendor": "claude", "sandbox": "workspace-write"}}]},
+
+  {"item_id": "migration", "title": "move the store to postgres"}
+]
+```
+
+One run: the version bump gets one stage, the migration gets the run's full pipeline. Item's
+own → the run's → the default built from `agent_specs`.
+
+A pipeline is resolved **once**, on an item's first pass, and stored on its thread. Editing a
+pipeline between passes cannot change what a half-finished item is doing — its cursor indexes
+the list it started with.
+
+### Where the gate names live
+
+The gate is on the **stage**; whether it fires is the **run's**. So one pipeline serves a
+gated and an ungated run without being rewritten:
+
+```bash
+uv run orchestra run … --pipeline tdd --gates investigation,final   # pauses twice per item
+uv run orchestra run … --pipeline tdd --gates ""                    # never pauses
+```
 
 ## Throw work away: `reset` and `rm`
 
@@ -100,13 +224,16 @@ checkpoint is already gone, so nothing on record can say where its worktrees wer
 uv run orchestra serve          # http://127.0.0.1:8321
 ```
 
-This is the primary GUI. From the page you can:
+This is the primary GUI, and the one screen the whole thing is for. From the page you can:
 
+- **Build the pipeline** — start from a template, then reorder, duplicate and delete stages;
+  pick the vendor, model, effort and sandbox per stage; say which stage each reviewer reviews
+  and where it pauses; and type what each agent is being asked for. The rules are checked as
+  you type, and **launch stays disabled until the pipeline would actually run**.
 - **Launch a run** — give it a goal for the master to decompose, or write one work item per
-  line. Append `[skip]` to an item line to skip that item's investigation: it runs
-  `implement ⇄ code_review` only, and its investigation gate never fires.
-- **Staff each role** — pick `claude`, `codex` or `cursor` per role in the launch form. Roles
-  you leave alone keep their defaults.
+  line.
+- **See where every item is** — a chip per stage, showing what has run and what is running
+  now, with that stage's instruction and staffing on hover.
 - **Watch live output** — every agent invocation is tailed to the page as it is written to
   disk, alongside the exact prompt that agent was given.
 - **Approve gates inline** — a paused item shows the options it is waiting on; releasing one
@@ -157,10 +284,10 @@ In the `run` input form, **`start_at` chooses the entry point**: `"goal"` runs t
 decomposition, `"items"` takes the list you supply. Gates surface in the interrupt panel and are
 released from there.
 
-## Reassigning vendors
+## Reassigning vendors without writing a pipeline
 
-`agent_specs` is graph state, so who fulfils which role is an input, not a code change — edit it
-in the Studio form or pass it from the CLI:
+If the default four-stage shape is what you want and you only need to change *who* does what,
+`agent_specs` still does that on its own — a pipeline is built from it:
 
 ```json
 {
@@ -171,9 +298,12 @@ in the Studio form or pass it from the CLI:
 }
 ```
 
+Pass it with `--agent-specs`, put it in `[agent_specs.<role>]`, or edit it in the Studio form.
+A `--pipeline` wins over it, because a pipeline already says who does what.
+
 Keep each reviewer on a **different vendor from the agent it reviews**. That independence is the
 entire point: the reviewer reads the artifact on disk cold rather than trusting the author's
-account of its own work.
+account of its own work. Every shipped template obeys it, and a test enforces that.
 
 ## Configuration
 
@@ -189,11 +319,29 @@ base_ref       = "develop"
 gates          = ["investigation", "final"]
 max_iterations = 4
 runs_root      = "/var/tmp/orchestra-runs"
+pipeline       = "tdd"                         # a template name, or a path to a JSON file
 
 [agent_specs.code_review]          # merged per role: this leaves the other three alone
 vendor = "codex"
 model  = "gpt-5.6-sol"
 effort = "xhigh"
+
+# Or spell the pipeline out here, when its shape is a property of this repo. One
+# [[pipeline]] table per stage, in order. This wins over `defaults.pipeline`; a
+# `--pipeline` flag wins over both.
+[[pipeline]]
+id     = "implement"
+role   = "implement"
+writes = true
+agent  = { vendor = "claude", effort = "high", sandbox = "workspace-write" }
+
+[[pipeline]]
+id          = "code_review"
+role        = "code_review"
+reviews     = "implement"
+gate        = "final"
+agent       = { vendor = "codex", model = "gpt-5.6-sol", effort = "xhigh" }
+instruction = "This repo's tests are slow; check the test exists, do not run the suite."
 
 [prompt_overrides]
 implement = "This repo targets Python 3.10. Do not use match statements."
@@ -237,23 +385,32 @@ runs/<run_id>/
                               releases it when the holder dies, crash included
   run.pid                     pid of the process currently driving this run; removed when
                               the pass ends, so its absence means nothing is working
+  pipeline.json               the stage list the web UI launched this run with
   <item_id>/
     worktree/                 git worktree on branch orchestra/<run_id>/<item_id>
-    investigation.v1.md       review.v1.json
-    investigation.v2.md       review.v2.json      ← v1 is never overwritten
-    implementation.v1.md      code_review.v1.json
-    diff.v1.patch
+    investigate.v1.md         investigation_review.v1.json
+    investigate.v2.md         investigation_review.v2.json   ← v1 is never overwritten
+    implement.v1.md           code_review.v1.json
+    implement.diff.v1.patch
     control.json              written when you kill an agent; the item pauses for
                               retry / skip / abort instead of looping
     logs/
       implement.v1.log        the agent's stdout, written as it arrives
       implement.v1.prompt.md  the exact prompt it was rendered
-      implement.v1.meta.json  role, iteration, vendor, model, effort, sandbox, pid, argv,
-                              start/finish times, exit code
+      implement.v1.meta.json  stage, role, iteration, vendor, model, effort, sandbox, pid,
+                              argv, start/finish times, exit code
 ```
 
+Everything is named after the **stage**, not the role, so reading the directory tells you which
+pipeline produced it. A pipeline may run one role twice with different briefs — `write_tests`
+and `implement` both use the `implement` prompt — and `(role, iteration)` stopped being unique
+the moment it could.
+
 Every artifact is versioned per iteration, so you can read `v1 → v2 → v3` and see where a loop
-drifted. Each work item works inside **its own git worktree** on `orchestra/<run_id>/<item_id>` —
+drifted. The version belongs to the **loop**: a reviewer shares the counter of the stage it
+reviews, which is what pairs `implement.v2.md` with `code_review.v2.json`.
+
+Each work item works inside **its own git worktree** on `orchestra/<run_id>/<item_id>` —
 your working tree is never touched.
 
 When an item reaches `finalize`, the orchestrator commits the worktree onto that branch. This is
@@ -275,9 +432,10 @@ with the worktree.
 
 ## Status
 
-Working: both graphs, the Claude and Codex runners, worktree isolation, the gates, the run
-registry, the CLI, the web UI, streamed agent logs, the kill → retry/skip/abort seam,
-`skip_investigation`, `reset` / `rm`, the run lock, commit-on-finalize, and the config files.
+Working: both graphs, custom pipelines end to end (CLI, config, web builder, per item), the
+Claude and Codex runners, worktree isolation, the gates, the run registry, the CLI, the web UI,
+streamed agent logs, the kill → retry/skip/abort seam, `skip_investigation`, `reset` / `rm`,
+the run lock, commit-on-finalize, and the config files.
 
 Implemented but **unverified**: the Cursor runner. `RUNNERS["cursor"]` exists and is wired like
 the others, but its flags have never been run against a real `cursor-agent` binary — none was
@@ -298,3 +456,4 @@ Known rough edges: a crash between `implement` and `code_review` can re-enter on
 a registry row still says `investigating` while `implement.v1` is running, because the node
 writes its status when it finishes — the invocation tree shows the truth; and `claude -p` writes
 its stdout in one burst at exit, so a live tail stalls and then floods.
+

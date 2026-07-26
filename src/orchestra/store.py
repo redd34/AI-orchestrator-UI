@@ -21,8 +21,8 @@ from typing import Any
 
 DEFAULT_DB = Path.home() / ".orchestra" / "registry.db"
 
-_JSON_RUN_FIELDS = ("gates", "agent_specs")
-_JSON_ITEM_FIELDS = ("artifacts", "last_verdict")
+_JSON_RUN_FIELDS = ("gates", "agent_specs", "pipeline")
+_JSON_ITEM_FIELDS = ("artifacts", "last_verdict", "pipeline")
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (
@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS runs (
     status      TEXT,
     gates       TEXT,
     agent_specs TEXT,
+    pipeline    TEXT,
     max_parallel INTEGER DEFAULT 2
 );
 CREATE TABLE IF NOT EXISTS work_items (
@@ -45,6 +46,8 @@ CREATE TABLE IF NOT EXISTS work_items (
     description   TEXT,
     status        TEXT,
     phase         TEXT,
+    stage         TEXT,
+    pipeline      TEXT,
     iteration     INTEGER DEFAULT 0,
     worktree_path TEXT,
     branch        TEXT,
@@ -57,6 +60,15 @@ CREATE TABLE IF NOT EXISTS work_items (
 );
 CREATE INDEX IF NOT EXISTS idx_items_run ON work_items(run_id);
 """
+
+# Columns added after the first release. `CREATE TABLE IF NOT EXISTS` is a no-op against a
+# database that already has the table, so a new column reaches an existing registry only
+# through an ALTER — without this, `upsert_run(pipeline=…)` fails with "no such column"
+# on every registry created before pipelines existed.
+_ADDED_COLUMNS: dict[str, dict[str, str]] = {
+    "runs": {"pipeline": "TEXT"},
+    "work_items": {"stage": "TEXT", "pipeline": "TEXT"},
+}
 
 
 def _now() -> str:
@@ -81,6 +93,11 @@ class Store:
     def init_schema(self) -> None:
         with self._connect() as conn:
             conn.executescript(_SCHEMA)
+            for table, columns in _ADDED_COLUMNS.items():
+                have = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+                for column, sql_type in columns.items():
+                    if column not in have:
+                        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {sql_type}")
 
     @staticmethod
     def _encode(fields: dict[str, Any], json_fields: tuple[str, ...]) -> dict[str, Any]:

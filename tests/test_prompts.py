@@ -13,6 +13,14 @@ CTX = {
     "prior_verdict": None,
 }
 
+
+def _ctx(**over):
+    """A copy of CTX, so a test that mutates one key cannot affect the next."""
+    ctx = {**CTX, "paths": dict(CTX["paths"])}
+    ctx.update(over)
+    return ctx
+
+
 ROLES = ("investigate", "investigation_review", "implement", "code_review")
 REVIEWER_ROLES = ("investigation_review", "code_review")
 PRODUCER_ROLES = ("investigate", "implement")
@@ -237,10 +245,10 @@ def test_rejected_investigator_is_pointed_at_its_previous_report():
         "worktree": "/wt",
         "iteration": 2,
         "paths": {
-            "investigation": "/runs/r/i/investigation.v2.md",
-            "prior_investigation": "/runs/r/i/investigation.v1.md",
-            "diff": "/runs/r/i/diff.v1.patch",
-            "out": "/runs/r/i/investigation.v2.md",
+            "investigation": "/runs/r/i/investigate.v2.md",
+            "prior_investigation": "/runs/r/i/investigate.v1.md",
+            "diff": "/runs/r/i/implement.diff.v1.patch",
+            "out": "/runs/r/i/investigate.v2.md",
         },
         "prior_verdict": {
             "blocking": [{"what": "null deref", "where": "a.py:1", "why": "crashes"}],
@@ -248,7 +256,7 @@ def test_rejected_investigator_is_pointed_at_its_previous_report():
         },
     }
     user = render("investigate", "claude", ctx).user
-    assert "/runs/r/i/investigation.v1.md" in user
+    assert "/runs/r/i/investigate.v1.md" in user
     assert "revise" in user.lower()
 
 
@@ -261,10 +269,10 @@ def test_first_round_investigator_is_not_pointed_at_a_file_that_does_not_exist()
         "worktree": "/wt",
         "iteration": 1,
         "paths": {
-            "investigation": "/runs/r/i/investigation.v1.md",
+            "investigation": "/runs/r/i/investigate.v1.md",
             "prior_investigation": "",
-            "diff": "/runs/r/i/diff.v1.patch",
-            "out": "/runs/r/i/investigation.v1.md",
+            "diff": "/runs/r/i/implement.diff.v1.patch",
+            "out": "/runs/r/i/investigate.v1.md",
         },
         "prior_verdict": None,
     }
@@ -320,3 +328,58 @@ def test_an_unknown_role_names_every_directory_it_looked_in(tmp_path, monkeypatc
     monkeypatch.setenv(PROMPTS_PATH_ENV, str(tmp_path))
     with pytest.raises(FileNotFoundError, match=str(tmp_path)):
         resolve_prompt_file("nope", "claude")
+
+
+# ---------------------------------------------------------------------------
+# a stage's own instruction, and who gets the verdict contract
+# ---------------------------------------------------------------------------
+
+
+def test_an_instruction_arrives_as_its_own_section_before_the_contract():
+    """It is the last thing the agent reads before starting, which is the whole point of
+    putting it in the user message rather than appending it to the house rules."""
+    bundle = render(
+        "implement",
+        "claude",
+        _ctx(),
+        instruction="Only the auth module. Leave the rest alone.",
+    )
+    assert "## What this stage is asking you for" in bundle.user
+    assert "Only the auth module" in bundle.user
+    assert bundle.user.index("Only the auth module") < bundle.user.index("Output contract")
+    # Not smuggled into the system prompt, where `prompt_overrides` lives.
+    assert "Only the auth module" not in bundle.system
+
+
+def test_no_instruction_leaves_the_prompt_exactly_as_it_was():
+    plain = render("implement", "claude", _ctx())
+    assert render("implement", "claude", _ctx(), instruction="").user == plain.user
+    assert render("implement", "claude", _ctx(), instruction="   ").user == plain.user
+    assert "asking you for" not in plain.user
+
+
+def test_an_instruction_is_templated_like_everything_else():
+    """So it can name a path or the item rather than repeating them by hand."""
+    bundle = render(
+        "implement", "claude", _ctx(), instruction="Write your notes to {{ paths.out }}."
+    )
+    assert f"Write your notes to {_ctx()['paths']['out']}." in bundle.user
+
+
+def test_the_reviewer_flag_decides_the_contract_not_the_role_name():
+    """A pipeline stage answers this from its own `reviews` field.
+
+    Without it, `security_review.md` — a role this module has never heard of — would be
+    asked for a markdown report and its verdict would be unparseable every round.
+    """
+    as_reviewer = render("investigate", "claude", _ctx(), reviewer=True)
+    assert "single JSON object" in as_reviewer.user
+    assert "as markdown and nothing else" not in as_reviewer.user
+
+    as_producer = render("code_review", "codex", _ctx(), reviewer=False)
+    assert "as markdown and nothing else" in as_producer.user
+    assert "single JSON object" not in as_producer.user
+
+    # Unset keeps the behaviour the four packaged roles have always had.
+    assert "single JSON object" in render("code_review", "codex", _ctx()).user
+    assert "single JSON object" not in render("implement", "claude", _ctx()).user

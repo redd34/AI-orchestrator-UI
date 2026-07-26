@@ -100,3 +100,29 @@ def test_pick_treats_a_falsy_flag_as_given():
     """`--gates ''` means "no gates" and must not fall through to the config."""
     config = {"defaults": {"gates": ["investigation"]}}
     assert pick(config, "defaults", "gates", [], ["final"]) == []
+
+
+def test_pipeline_may_be_an_array_of_tables(tmp_path, home):
+    project = tmp_path / "orchestra.toml"
+    project.write_text(
+        '[[pipeline]]\nid = "build"\nrole = "implement"\n'
+        'agent = { vendor = "claude", sandbox = "workspace-write" }\n'
+    )
+    loaded = load_config(start=tmp_path)
+    assert [stage["id"] for stage in loaded["pipeline"]] == ["build"]
+
+
+def test_a_single_pipeline_table_is_a_loud_error(tmp_path, home):
+    """`[pipeline]` instead of `[[pipeline]]` is the mistake TOML makes easy.
+
+    Left to the pipeline layer it would surface as "expected a non-empty list of stages",
+    which does not tell you the fix.
+    """
+    (tmp_path / "orchestra.toml").write_text('[pipeline]\nid = "build"\n')
+    with pytest.raises(ConfigError, match=r"\[\[pipeline\]\]"):
+        load_config(start=tmp_path)
+
+
+def test_defaults_may_name_a_pipeline_template(tmp_path, home):
+    (tmp_path / "orchestra.toml").write_text('[defaults]\npipeline = "tdd"\n')
+    assert load_config(start=tmp_path)["defaults"]["pipeline"] == "tdd"
