@@ -3,7 +3,10 @@
  * Governing rule (TUI spec §7): render what the run reports. The invocation tree is
  * whatever /api/runs/{id} returns; pause actions are whatever the interrupt payload's
  * `options` array names; the artifact tab shows whatever artifacts the run recorded for
- * that (role, iteration). No role list, no gate list, no pipeline shape lives here.
+ * that stage and iteration. No role list, no gate list, no pipeline shape lives here —
+ * the builder's vocabulary comes from /api/vocabulary, which reads it off `schemas.py`,
+ * because a second copy of the vendor list in this file is a copy that goes stale the
+ * moment a vendor is added.
  *
  * Everything user-supplied reaches the DOM through textContent, never innerHTML: a goal
  * containing "<" is ordinary, and an agent's stdout is entirely untrusted text.
@@ -23,6 +26,9 @@ const state = {
   // reports itself idle. Without this window the gate buttons come back enabled on the
   // very next poll and a second pass can be launched into the same worktree.
   resumeGuardUntil: 0,
+  vocab: null,      // /api/vocabulary: vendors, efforts, sandboxes, roles, templates
+  stages: [],       // the pipeline being built, the builder's single source of truth
+  validateTimer: null,
 };
 
 const $ = (sel) => document.querySelector(sel);
@@ -74,7 +80,8 @@ async function refreshRuns() {
     for (const inv of run.running ?? []) {
       li.append(document.createElement("br"));
       li.append(el("small", "running-now",
-        `▸ ${inv.item_id} ${inv.role} v${inv.iteration} ${sinceStarted(inv.started_at)}`));
+        `▸ ${inv.item_id} ${inv.stage ?? inv.role} ${inv.vendor ?? ""} v${inv.iteration} ` +
+        sinceStarted(inv.started_at)));
     }
     li.onclick = () => { selectRun(run.run_id); };
     return li;
@@ -147,6 +154,7 @@ async function refreshRun() {
     if (!detail || state.runId !== runId) return;  // the user moved on mid-flight
     state.detail = detail;
     renderRunHeader(detail);
+    renderRunPipeline(detail);
     renderPending(pending.pending ?? [], detail.run.alive);
     renderItems(detail.items ?? []);
   } finally {
@@ -170,6 +178,49 @@ function renderRunHeader(detail) {
   const del = el("button", "danger", "delete run");
   del.onclick = () => deleteRun(detail);
   actions.append(link, del);
+}
+
+/* ---- the pipeline, as configured and as reached ------------------------ */
+
+/** A one-line summary of what this run was told to do. */
+function renderRunPipeline(detail) {
+  const box = $("#run-pipeline");
+  const stages = detail.run.pipeline ?? detail.items?.find((i) => i.pipeline)?.pipeline;
+  if (!stages?.length) { box.replaceChildren(); return; }
+  const line = el("div", "pipeline-line");
+  line.append(el("span", "label", "pipeline"));
+  line.append(el("code", null, stages.map(stageLabel).join("  →  ")));
+  box.replaceChildren(line);
+}
+
+/** `code_review(codex)⇄` — the vendor and whether it sends work back. */
+function stageLabel(stage) {
+  return `${stage.id}(${stage.agent?.vendor ?? "?"})${stage.reviews ? "⇄" : ""}`;
+}
+
+/** One chip per stage: where this item is, where it has been, what is left. */
+function stageStrip(item) {
+  const strip = el("div", "strip");
+  const reached = new Set((item.invocations ?? []).map((inv) => inv.stage ?? inv.role));
+  for (const stage of item.pipeline ?? []) {
+    const done = reached.has(stage.id);
+    const here = item.stage === stage.id;
+    const chip = el("span", `chip${done ? " done" : ""}${here ? " here" : ""}`, stage.id);
+    // Everything about the stage that is not in its name, on hover — the instruction
+    // especially, since it is the thing you set and then want to check you set.
+    chip.title = [
+      `role: ${stage.role}`,
+      `agent: ${[stage.agent?.vendor, stage.agent?.model, stage.agent?.effort,
+                 stage.agent?.sandbox].filter(Boolean).join(" ")}`,
+      stage.reviews ? `reviews: ${stage.reviews}` : null,
+      stage.gate ? `gate: ${stage.gate}` : null,
+      stage.instruction ? `asked for: ${stage.instruction}` : null,
+    ].filter(Boolean).join("\n");
+    if (stage.reviews) chip.append(el("span", "mark", "⇄"));
+    if (stage.gate) chip.append(el("span", "mark", "⏸"));
+    strip.append(chip);
+  }
+  return strip;
 }
 
 async function deleteRun(detail) {
@@ -226,7 +277,10 @@ function renderItems(items) {
   tree.replaceChildren(...items.map((item) => {
     const div = el("div", "item");
     const head = el("div", "head", `${item.item_id} ${item.title ?? ""}`);
-    head.append(el("span", "status", ` · ${item.status ?? ""} · ${item.phase ?? ""}`));
+    // The stage, not the phase: "implementation" was the whole answer when there were two
+    // phases and four roles, and stopped being one when the stage list became yours.
+    const where = item.stage ? `at ${item.stage}` : (item.phase ?? "");
+    head.append(el("span", "status", ` · ${item.status ?? ""} · ${where}`));
     // The branch is the one string a user who just approved the final gate wants to
     // paste into a terminal; the worktree path is on hover for the same reason.
     if (item.branch) {
@@ -238,6 +292,7 @@ function renderItems(items) {
     reset.onclick = (event) => { event.stopPropagation(); resetItem(item); };
     head.append(reset);
     div.append(head);
+    if (item.pipeline?.length) div.append(stageStrip(item));
     for (const inv of item.invocations ?? []) {
       div.append(invocationRow(item, inv));
     }
@@ -245,14 +300,22 @@ function renderItems(items) {
   }));
 }
 
+/** Stage and iteration, which is what identifies an invocation once a pipeline may run
+ *  the same role twice. */
+const invKey = (inv) => `${inv.stage ?? inv.role}#${inv.iteration}`;
+
 function invocationRow(item, inv) {
   const [glyph, cls] = GLYPH(inv);
   const sel = state.selected;
   const row = el("div", "inv" + (sel && sel.itemId === item.item_id &&
-    sel.inv.role === inv.role && sel.inv.iteration === inv.iteration ? " selected" : ""));
+    invKey(sel.inv) === invKey(inv) ? " selected" : ""));
+  const name = el("span", null, `${inv.stage ?? inv.role} v${inv.iteration}`);
+  // A stage id names the step; the role names the prompt behind it. They differ exactly
+  // when you asked one prompt for two different things, which is worth being able to see.
+  if (inv.stage && inv.role && inv.stage !== inv.role) name.title = `role: ${inv.role}`;
   row.append(
     el("span", `glyph ${cls}`, glyph),
-    el("span", null, `${inv.role} v${inv.iteration}`),
+    name,
     el("small", null, `${inv.vendor ?? ""} ${inv.model ?? ""}`),
   );
   const took = invDuration(inv);
@@ -282,9 +345,10 @@ function renderPending(rows, alive) {
   box.replaceChildren(...rows.map(({ item_id, interrupt }) => {
     const div = el("div", "pending");
     const who = item_id ?? "the item list";
-    const what = interrupt.kind === "killed" ? `${who}: agent killed (${interrupt.phase})`
-      : interrupt.kind === "loop_exhausted" ? `${who}: ${interrupt.phase} loop exhausted`
-      : `${who}: waiting at the ${interrupt.gate} gate`;
+    const at = interrupt.stage ? ` at ${interrupt.stage}` : "";
+    const what = interrupt.kind === "killed" ? `${who}: agent killed${at}`
+      : interrupt.kind === "loop_exhausted" ? `${who}: loop exhausted${at}`
+      : `${who}: waiting at the ${interrupt.gate} gate${at}`;
     div.append(el("div", null, `⏸ ${what}`));
     if (interrupt.verdict?.rationale) {
       const line = el("div");
@@ -343,10 +407,12 @@ function select(item, inv, row) {
 
   const took = invDuration(inv);
   const facts = [
-    `${item.item_id} · ${inv.role} v${inv.iteration}`,
+    `${item.item_id} · ${inv.stage ?? inv.role} v${inv.iteration}`,
+    inv.stage && inv.role && inv.stage !== inv.role ? `role ${inv.role}` : null,
+    inv.reviews ? `reviews ${inv.reviews}` : null,
     [inv.vendor ?? "?", inv.model, inv.effort, inv.sandbox].filter(Boolean).join(" "),
     inv.running ? `running${took ? ` ${took}` : ""}` : `exit ${inv.exit_code}${took ? ` in ${took}` : ""}`,
-  ];
+  ].filter(Boolean);
   const header = $("#detail-header");
   header.replaceChildren(el("div", null, facts.join(" · ")));
   // The command line is what you actually want the moment a vendor CLI misbehaves.
@@ -380,11 +446,14 @@ async function renderTab() {
       .catch(() => "(no prompt file)");
     return;
   }
-  if (state.tab === "verdict") {
-    // Whatever the run recorded for this (role, iteration) — a verdict for a reviewer,
-    // a report for a producer, a diff for the implementer. Never a guessed filename.
-    const mine = sel.artifacts.filter(
-      (a) => a.role === inv.role && Number(a.iteration) === Number(inv.iteration));
+  if (state.tab === "artifact") {
+    // Whatever the run recorded for this (stage, iteration) — a verdict for a reviewer,
+    // a report for a producer, a diff for a writer. Never a guessed filename. Matched on
+    // stage, with role as the fallback for artifacts recorded before stages had ids: two
+    // stages can share a role, so role alone would show you the wrong one's output.
+    const mine = sel.artifacts.filter((a) =>
+      ((a.stage || a.role) === (inv.stage ?? inv.role)) &&
+      Number(a.iteration) === Number(inv.iteration));
     if (!mine.length) { body.textContent = "(no artifact recorded for this invocation yet)"; return; }
     const parts = await Promise.all(mine.map(async (a) =>
       `── ${a.path} (${a.kind}) ──\n` +
@@ -412,39 +481,253 @@ $("#tabs").onclick = (event) => {
   renderTab();
 };
 
-/* ---- new run dialog ----------------------------------------------------- */
+/* ---- the pipeline builder ----------------------------------------------
+ *
+ * `state.stages` is the single source of truth. Every control writes into it and then
+ * re-renders, rather than the DOM holding half the pipeline and this file the other half:
+ * reordering a stage has to move its instruction, its staffing and its `reviews` target
+ * with it, and reading those back out of inputs at submit time is how that goes wrong.
+ *
+ * The vocabulary — vendors, efforts, sandboxes, roles, templates — is fetched, never
+ * hardcoded. The rules are checked by the server as you type, for the same reason: this
+ * file must not hold a second, drifting copy of what a valid pipeline is.
+ */
 
-// The DEFAULT staffing form only. The tree above never assumes these roles: a custom
-// pipeline still renders, it just isn't configurable from this form yet.
-const ROLES_HINT = ["investigate", "investigation_review", "implement", "code_review"];
-const VENDORS = ["claude", "codex", "cursor"];
-
-function buildStaffing() {
-  const box = $("#staffing");
-  box.replaceChildren(box.querySelector("legend"));
-  for (const role of ROLES_HINT) {
-    const label = document.createElement("label");
-    const name = el("span", null, role);
-    name.style.width = "170px";
-    label.append(name);
-    const select = document.createElement("select");
-    select.name = `vendor:${role}`;
-    for (const vendor of VENDORS) {
-      const opt = new Option(vendor, vendor);
-      // Reviewers default to a different vendor from the producer they review
-      // (DECISIONS.md: independence is the point).
-      if ((role.includes("review") && vendor === "codex") ||
-          (!role.includes("review") && vendor === "claude")) opt.selected = true;
-      select.append(opt);
-    }
-    label.append(select);
-    box.append(label);
-  }
+/** A <select> over `options`, with `value` selected; `blank` adds an empty first choice. */
+function selectOf(options, value, blank) {
+  const sel = document.createElement("select");
+  if (blank !== undefined) sel.append(new Option(blank, ""));
+  for (const option of options) sel.append(new Option(option, option));
+  sel.value = value ?? "";
+  return sel;
 }
 
-$("#new-run-btn").onclick = () => {
-  buildStaffing();
+function labelled(text, control, cls) {
+  const wrap = el("label", cls);
+  wrap.append(el("span", "cap", text), control);
+  return wrap;
+}
+
+/** Producers that run before `index` — the only legal targets for a `reviews`. */
+function reviewableBefore(index) {
+  return state.stages.slice(0, index).filter((s) => !s.reviews).map((s) => s.id);
+}
+
+/* A re-render replaces the whole stage list, which blurs whatever input the user was in
+ * — and a blur can fire the `change` handler that asked for the render in the first
+ * place. Re-entering `replaceChildren` that way throws ("the node to be removed is no
+ * longer a child of this node"), so every handler asks for a render and exactly one
+ * happens, after the event has finished. */
+let renderQueued = false;
+function queueRender() {
+  if (renderQueued) return;
+  renderQueued = true;
+  setTimeout(() => { renderQueued = false; renderStages(); }, 0);
+}
+
+function renderStages() {
+  const list = $("#stage-list");
+  const vocab = state.vocab ?? {};
+  list.replaceChildren(...state.stages.map((stage, index) => {
+    const card = el("div", "stage");
+
+    const head = el("div", "stage-head");
+    head.append(el("span", "num", `${index + 1}`));
+
+    const id = document.createElement("input");
+    id.className = "id";
+    id.value = stage.id ?? "";
+    id.placeholder = "stage id";
+    id.oninput = () => { stage.id = id.value.trim(); scheduleValidate(); };
+    // Not a re-render on every keystroke: that would move the caret to the end of the
+    // field on every character typed.
+    id.onchange = queueRender;
+    head.append(labelled("id", id, "grow"));
+
+    const role = selectOf(vocab.roles ?? [], stage.role);
+    role.onchange = () => { stage.role = role.value; queueRender(); };
+    head.append(labelled("prompt role", role));
+
+    const vendor = selectOf(vocab.vendors ?? [], stage.agent?.vendor);
+    vendor.onchange = () => { stage.agent.vendor = vendor.value; queueRender(); };
+    head.append(labelled("vendor", vendor));
+
+    const model = document.createElement("input");
+    model.value = stage.agent?.model ?? "";
+    model.placeholder = "default";
+    model.oninput = () => { stage.agent.model = model.value.trim() || null; };
+    head.append(labelled("model", model, "grow"));
+
+    const effort = selectOf(vocab.efforts ?? [], stage.agent?.effort);
+    effort.onchange = () => { stage.agent.effort = effort.value; };
+    head.append(labelled("effort", effort));
+
+    const controls = el("span", "stage-controls");
+    for (const [glyph, hint, fn] of [
+      ["↑", "move earlier", () => move(index, -1)],
+      ["↓", "move later", () => move(index, 1)],
+      ["⧉", "duplicate", () => duplicate(index)],
+      ["✕", "remove", () => remove(index)],
+    ]) {
+      const btn = el("button", null, glyph);
+      btn.type = "button";
+      btn.title = hint;
+      btn.onclick = fn;
+      controls.append(btn);
+    }
+    head.append(controls);
+    card.append(head);
+
+    const second = el("div", "stage-head");
+
+    const reviews = selectOf(reviewableBefore(index), stage.reviews, "— produces work —");
+    reviews.onchange = () => {
+      stage.reviews = reviews.value || null;
+      // A reviewer reads; only a producer is asked to change files. Flipping the one
+      // implies the other, and leaving them inconsistent is rejected by the server.
+      if (stage.reviews) { stage.writes = false; stage.agent.sandbox = "read-only"; }
+      queueRender();
+    };
+    second.append(labelled("reviews", reviews, "grow"));
+
+    const gate = selectOf(vocab.gates ?? [], stage.gate, "— no pause —");
+    gate.onchange = () => { stage.gate = gate.value || null; scheduleValidate(); };
+    second.append(labelled("pause after (gate)", gate));
+
+    const sandbox = selectOf(vocab.sandboxes ?? [], stage.agent?.sandbox);
+    sandbox.onchange = () => { stage.agent.sandbox = sandbox.value; scheduleValidate(); };
+    second.append(labelled("sandbox", sandbox));
+
+    const writes = document.createElement("input");
+    writes.type = "checkbox";
+    writes.checked = Boolean(stage.writes);
+    writes.disabled = Boolean(stage.reviews);
+    writes.onchange = () => {
+      stage.writes = writes.checked;
+      if (stage.writes && stage.agent.sandbox === "read-only") {
+        stage.agent.sandbox = "workspace-write";
+      }
+      queueRender();
+    };
+    second.append(labelled("edits the code", writes, "check"));
+    card.append(second);
+
+    const instruction = document.createElement("textarea");
+    instruction.rows = 2;
+    instruction.value = stage.instruction ?? "";
+    instruction.placeholder =
+      "What this stage is asked for — \"only the auth module\", \"write the tests and " +
+      "nothing else\", \"check the migration path\". Left empty, the role's prompt stands alone.";
+    instruction.oninput = () => { stage.instruction = instruction.value; };
+    card.append(labelled("asking for", instruction, "full"));
+    return card;
+  }));
+  scheduleValidate();
+}
+
+function move(index, delta) {
+  const target = index + delta;
+  if (target < 0 || target >= state.stages.length) return;
+  const [stage] = state.stages.splice(index, 1);
+  state.stages.splice(target, 0, stage);
+  // A reviewer that has just been dragged above the stage it reviews no longer has a
+  // legal target. Dropping the link beats an error the user cannot act on from here.
+  for (let i = 0; i < state.stages.length; i += 1) {
+    const s = state.stages[i];
+    if (s.reviews && !reviewableBefore(i).includes(s.reviews)) s.reviews = null;
+  }
+  queueRender();
+}
+
+function duplicate(index) {
+  const copy = structuredClone(state.stages[index]);
+  copy.id = uniqueId(copy.id);
+  state.stages.splice(index + 1, 0, copy);
+  queueRender();
+}
+
+function remove(index) {
+  const [gone] = state.stages.splice(index, 1);
+  for (const stage of state.stages) if (stage.reviews === gone.id) stage.reviews = null;
+  queueRender();
+}
+
+function uniqueId(base) {
+  const taken = new Set(state.stages.map((s) => s.id));
+  let candidate = `${base}-2`;
+  for (let n = 2; taken.has(candidate); n += 1) candidate = `${base}-${n}`;
+  return candidate;
+}
+
+function addStage() {
+  state.stages.push({
+    id: uniqueId("stage"),
+    role: state.vocab?.roles?.[0] ?? "investigate",
+    agent: { vendor: state.vocab?.vendors?.[0] ?? "claude", effort: "high", sandbox: "read-only" },
+    instruction: "",
+    reviews: null,
+    gate: null,
+    writes: false,
+  });
+  queueRender();
+}
+
+/** Ask the server whether this pipeline would run. Debounced — it is called per keystroke. */
+function scheduleValidate() {
+  clearTimeout(state.validateTimer);
+  state.validateTimer = setTimeout(async () => {
+    const status = $("#pipeline-status");
+    const result = await api("/api/pipeline/validate", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(state.stages),
+    }).catch((err) => ({ ok: false, error: err.message }));
+    status.className = result.ok ? "ok" : "bad";
+    status.textContent = result.ok ? result.summary : result.error;
+    $("#launch-btn").disabled = !result.ok;
+  }, 250);
+}
+
+/* ---- new run dialog ----------------------------------------------------- */
+
+async function loadVocabulary() {
+  state.vocab = await api("/api/vocabulary").catch(() => null);
+  if (!state.vocab) return;
+  const picker = $("#template-picker");
+  picker.replaceChildren(...state.vocab.templates.map(
+    (t) => new Option(t.title, t.name)));
+  picker.onchange = () => applyTemplate(picker.value);
+}
+
+function applyTemplate(name) {
+  const found = state.vocab?.templates?.find((t) => t.name === name);
+  if (!found) return;
+  $("#template-blurb").textContent = found.description;
+  // Cloned, or editing one run's pipeline would edit the template for the next.
+  state.stages = structuredClone(found.stages);
+  renderStages();
+}
+
+$("#add-stage").onclick = addStage;
+$("#copy-pipeline").onclick = async () => {
+  const json = JSON.stringify(state.stages, null, 2);
+  const status = $("#pipeline-status");
+  try {
+    await navigator.clipboard.writeText(json);
+    status.className = "ok";
+    status.textContent = "copied — orchestra run --pipeline that.json";
+  } catch {
+    // No clipboard permission (or no HTTPS). Showing the JSON still gets it to the user.
+    status.className = "";
+    status.textContent = json;
+  }
+};
+
+$("#new-run-btn").onclick = async () => {
+  if (!state.vocab) await loadVocabulary();
+  if (!state.stages.length) applyTemplate($("#template-picker").value);
   $("#launch-error").textContent = "";
+  renderStages();
   $("#new-run-dialog").showModal();
 };
 
@@ -452,33 +735,20 @@ $("#new-run-form").onsubmit = async (event) => {
   if (event.submitter?.value !== "launch") return;
   event.preventDefault();
   const form = new FormData(event.target);
-  const specs = {};
-  for (const [key, value] of form) {
-    if (!key.startsWith("vendor:")) continue;
-    const role = key.slice("vendor:".length);
-    specs[role] = {
-      vendor: value,
-      effort: role.includes("review") ? "xhigh" : "high",
-      sandbox: role === "implement" ? "workspace-write" : "read-only",
-      ...(value === "codex" ? { model: "gpt-5.6-sol" } : {}),
-    };
-  }
   const payload = {
     repo: form.get("repo"),
     base_ref: String(form.get("base_ref") || "main"),
     gates: String(form.get("gates") ?? "").split(",").map((s) => s.trim()).filter(Boolean),
     max_iterations: Number(form.get("max_iterations") || 3),
-    agent_specs: specs,
+    pipeline: state.stages,
   };
   const body = String(form.get("body") ?? "").trim();
   if (!body) { $("#launch-error").textContent = "give it a goal or at least one item"; return; }
   if (form.get("mode") === "goal") {
     payload.goal = body;
   } else {
-    payload.items = body.split("\n").map((s) => s.trim()).filter(Boolean).map((line) => {
-      const skip = /\[skip\]\s*$/i.test(line);
-      return { title: line.replace(/\[skip\]\s*$/i, "").trim(), skip_investigation: skip };
-    });
+    payload.items = body.split("\n").map((s) => s.trim()).filter(Boolean)
+      .map((title) => ({ title }));
   }
   try {
     const { run_id } = await api("/api/runs", {

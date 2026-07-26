@@ -21,7 +21,7 @@ import subprocess
 import threading
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
 import anyio
 from fastapi import FastAPI, HTTPException, Request, Response
@@ -30,10 +30,12 @@ from fastapi.staticfiles import StaticFiles
 from langgraph.checkpoint.sqlite import SqliteSaver
 from pydantic import BaseModel, field_validator, model_validator
 
+from orchestra import pipeline as pipe
 from orchestra.cli import DECISIONS, pid_alive
 from orchestra.graph import build_run_graph, latest_results
-from orchestra.schemas import AgentSpec
+from orchestra.schemas import BUILTIN_ROLES, AgentSpec, Effort, Sandbox, Vendor
 from orchestra.store import DEFAULT_DB, Store
+from orchestra.templates import catalogue
 
 _META_NAME = re.compile(r"^(?P<role>.+)\.v(?P<iteration>\d+)\.meta\.json$")
 
@@ -99,6 +101,9 @@ class LaunchRequest(BaseModel):
     gates: list[str] | None = None
     max_iterations: int = 3
     agent_specs: dict[str, dict] | None = None
+    # The run's pipeline. Absent means "build the default from agent_specs", so the older
+    # staffing-only form still launches a run.
+    pipeline: list[dict] | None = None
 
     @model_validator(mode="after")
     def _goal_xor_items(self) -> LaunchRequest:
@@ -115,6 +120,39 @@ class LaunchRequest(BaseModel):
                 AgentSpec(**spec)
             except Exception as exc:
                 raise ValueError(f"agent_specs[{role}]: {exc}") from None
+        return value
+
+    @field_validator("pipeline")
+    @classmethod
+    def _pipeline_runs(cls, value: list[dict] | None) -> list[dict] | None:
+        """Every rule `pipeline.validate` knows, enforced at the form.
+
+        `check_prompts` is on here and nowhere else in the request path: the server is the
+        one caller that knows the prompt search path the spawned run will inherit, and a
+        stage naming a role with no prompt file is a 422 on the form rather than a failed
+        item four stages in.
+        """
+        if value is None:
+            return None
+        try:
+            return [stage.model_dump() for stage in pipe.validate(value, check_prompts=True)]
+        except pipe.PipelineError as exc:
+            raise ValueError(str(exc)) from None
+
+    @field_validator("items")
+    @classmethod
+    def _item_pipelines_run(cls, value: list[dict] | None) -> list[dict] | None:
+        """A per-item pipeline is checked too — it is the same mistake, one level down."""
+        for item in value or []:
+            custom = item.get("pipeline") if isinstance(item, dict) else None
+            if not custom:
+                continue
+            try:
+                item["pipeline"] = [s.model_dump() for s in pipe.validate(custom)]
+            except pipe.PipelineError as exc:
+                raise ValueError(
+                    f"items[{item.get('item_id') or item.get('title')}]: {exc}"
+                ) from None
         return value
 
 
@@ -192,6 +230,9 @@ def _invocations(item_dir: Path) -> list[dict]:
             {
                 **meta,
                 "role": meta.get("role") or match["role"],
+                # The log stem is the stage id, so the filename is the fallback for an
+                # invocation logged before stages had names of their own.
+                "stage": meta.get("stage") or match["role"],
                 "iteration": int(meta.get("iteration") or match["iteration"]),
                 "running": running,
                 "log": str(logs / f"{stem}.log"),
@@ -246,7 +287,9 @@ def create_app(runs_root: Path, db_path: Path | None = None) -> FastAPI:
             out += [
                 {
                     "item_id": item_dir.name,
+                    "stage": inv["stage"],
                     "role": inv["role"],
+                    "vendor": inv.get("vendor"),
                     "iteration": inv["iteration"],
                     "started_at": inv.get("started_at"),
                 }
@@ -306,6 +349,43 @@ def create_app(runs_root: Path, db_path: Path | None = None) -> FastAPI:
         return not _run_alive(run_id)
 
     # ---- read API ------------------------------------------------------
+
+    @app.get("/api/vocabulary")
+    def vocabulary() -> dict:
+        """Every choice the pipeline builder can offer, straight from the schemas.
+
+        The page holds no vendor list, no effort ladder and no role list of its own. Those
+        are `Literal`s in `schemas.py`, and a UI keeping a second copy of them is a UI
+        that goes stale the moment a vendor is added — the exact failure the old launch
+        form had, with its four hardcoded roles.
+        """
+        return {
+            # "stub" is a test runner and has no business in a launch form.
+            "vendors": [v for v in get_args(Vendor) if v != "stub"],
+            "efforts": list(get_args(Effort)),
+            "sandboxes": list(get_args(Sandbox)),
+            "roles": list(BUILTIN_ROLES),
+            "gates": ["items", "investigation", "final"],
+            "templates": catalogue(),
+            "default_pipeline": pipe.default_pipeline(),
+        }
+
+    @app.post("/api/pipeline/validate")
+    def validate_pipeline(stages: list[dict]) -> dict:
+        """Check a pipeline without launching anything.
+
+        The builder calls this as you edit, so "this reviewer points at a stage that runs
+        after it" arrives while you are looking at the stage, not as a 422 on submit.
+        """
+        try:
+            parsed = pipe.validate(stages, check_prompts=True)
+        except pipe.PipelineError as exc:
+            return {"ok": False, "error": str(exc)}
+        return {
+            "ok": True,
+            "summary": pipe.summary(parsed),
+            "stages": [stage.model_dump() for stage in parsed],
+        }
 
     @app.get("/api/runs")
     def list_runs() -> list[dict]:
@@ -466,6 +546,13 @@ def create_app(runs_root: Path, db_path: Path | None = None) -> FastAPI:
             specs_file = run_dir / "agent_specs.json"
             specs_file.write_text(json.dumps(request.agent_specs, indent=2), encoding="utf-8")
             argv += ["--agent-specs", str(specs_file)]
+        if request.pipeline is not None:
+            # Written into the run directory rather than passed inline: it is the record of
+            # what this run was configured to do, and it survives for post-mortems next to
+            # the artifacts it produced.
+            pipeline_file = run_dir / "pipeline.json"
+            pipeline_file.write_text(json.dumps(request.pipeline, indent=2), encoding="utf-8")
+            argv += ["--pipeline", str(pipeline_file)]
         _spawn_detached(argv, run_dir / "launch.log")
         return {"run_id": run_id}
 
@@ -529,11 +616,15 @@ def create_app(runs_root: Path, db_path: Path | None = None) -> FastAPI:
         # and the order guarantees the kill is classified as deliberate, not a timeout.
         # Scoped to the invocation being killed: an agent that finishes before the
         # signal lands leaves this marker behind, and an unscoped one would sit there
-        # waiting to dress up some later, unrelated timeout as a deliberate kill.
+        # waiting to dress up some later, unrelated timeout as a deliberate kill. The
+        # scope is the *stage*, because a pipeline may run one role twice and `role`
+        # stopped identifying an invocation then; it is still written for markers read by
+        # an older orchestra.
         (item_dir / "control.json").write_text(
             json.dumps(
                 {
                     "action": "interrupt",
+                    "stage": inv.get("stage") or inv["role"],
                     "role": inv["role"],
                     "iteration": inv["iteration"],
                     "pid": inv["pid"],
@@ -542,7 +633,12 @@ def create_app(runs_root: Path, db_path: Path | None = None) -> FastAPI:
             encoding="utf-8",
         )
         _terminate(int(inv["pid"]))
-        return {"killed": inv["pid"], "role": inv["role"], "iteration": inv["iteration"]}
+        return {
+            "killed": inv["pid"],
+            "stage": inv.get("stage") or inv["role"],
+            "role": inv["role"],
+            "iteration": inv["iteration"],
+        }
 
     # ---- the page ------------------------------------------------------
 
@@ -551,5 +647,14 @@ def create_app(runs_root: Path, db_path: Path | None = None) -> FastAPI:
     @app.get("/")
     def index() -> FileResponse:
         return FileResponse(static_dir / "index.html")
+
+    @app.get("/favicon.ico")
+    def favicon() -> Response:
+        """204, so the browser stops asking and the console stays readable.
+
+        A 404 per page load is five lines of noise in the log you go to when something is
+        actually wrong, which is the only reason this exists.
+        """
+        return Response(status_code=204)
 
     return app

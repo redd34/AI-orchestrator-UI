@@ -21,6 +21,9 @@
           <h2 id="run-title">select a run</h2>
           <div id="run-actions"></div>
         </header>
+        <!-- The run's pipeline as configured: what this run is doing, in what order,
+             with whom — without opening a single artifact. -->
+        <div id="run-pipeline"></div>
         <div id="pending-box"></div>
         <div id="item-tree"></div>
       </section>
@@ -29,27 +32,52 @@
         <nav id="tabs">
           <button data-tab="output" class="active" type="button">output</button>
           <button data-tab="prompt" type="button">prompt</button>
-          <button data-tab="verdict" type="button">verdict</button>
+          <button data-tab="artifact" type="button">artifact</button>
         </nav>
         <pre id="detail-body">select an invocation</pre>
       </section>
     </main>
+
     <dialog id="new-run-dialog">
       <form id="new-run-form" method="dialog">
         <h2>New run</h2>
-        <label>Repository path <input name="repo" required placeholder="/Users/you/code/project"></label>
-        <label>Base ref <input name="base_ref" value="main"></label>
-        <label>Mode
-          <select name="mode">
-            <option value="goal">goal — master decomposes it</option>
-            <option value="items">items — one per line</option>
-          </select>
-        </label>
-        <label>Goal / items <textarea name="body" rows="6"
-          placeholder="goal text, or one item per line; append [skip] to skip investigation"></textarea></label>
-        <label>Gates <input name="gates" value="investigation,final"></label>
-        <label>Max iterations <input name="max_iterations" type="number" value="3" min="1"></label>
-        <fieldset id="staffing"><legend>Staffing (vendor per role)</legend></fieldset>
+        <div class="cols">
+          <div class="col">
+            <label>Repository path
+              <input name="repo" required placeholder="/Users/you/code/project"></label>
+            <label>Base ref <input name="base_ref" value="main"></label>
+            <label>Mode
+              <select name="mode">
+                <option value="goal">goal — master decomposes it into items</option>
+                <option value="items">items — one per line</option>
+              </select>
+            </label>
+            <label>Goal / items <textarea name="body" rows="5"
+              placeholder="goal text, or one item per line"></textarea></label>
+          </div>
+          <div class="col">
+            <label>Start from a template
+              <select id="template-picker"></select></label>
+            <p id="template-blurb" class="hint"></p>
+            <label>Human gates
+              <input name="gates" value="investigation,final">
+              <span class="hint">A stage pauses only if its gate name is listed here, so one
+                pipeline serves a gated and an ungated run.</span></label>
+            <label>Max review rounds per loop
+              <input name="max_iterations" type="number" value="3" min="1"></label>
+          </div>
+        </div>
+
+        <fieldset id="pipeline-box">
+          <legend>Pipeline — the order, the staffing, and what each one is asked for</legend>
+          <div id="stage-list"></div>
+          <div class="pipeline-foot">
+            <button type="button" id="add-stage">+ add stage</button>
+            <button type="button" id="copy-pipeline">copy JSON</button>
+            <span id="pipeline-status"></span>
+          </div>
+        </fieldset>
+
         <p id="launch-error"></p>
         <menu>
           <button value="cancel" type="submit">cancel</button>

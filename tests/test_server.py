@@ -264,7 +264,9 @@ def test_list_runs_reports_what_is_running_now(client, db_path, runs_root):
     assert row["running"] == [
         {
             "item_id": "i-1",
+            "stage": "investigate",
             "role": "investigate",
+            "vendor": "claude",
             "iteration": 1,
             "started_at": "2026-07-25T00:00:00+00:00",
         }
