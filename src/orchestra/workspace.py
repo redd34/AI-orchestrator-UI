@@ -50,9 +50,10 @@ A shared scratchpad for the implementer and the reviewer. Git never sees it.
 Append; never rewrite or delete what the other agent wrote. Sign each entry with the
 role and iteration that wrote it, e.g. `## implement v2`.
 
-The implementer may ask for a deeper review by putting a marker on its own line:
-`<!-- depth: medium -->`. It can only raise the depth the orchestrator picked, never
-lower it.
+The implementer may ask for a deeper review with an HTML-comment depth marker; its prompt
+carries the exact syntax. A marker can only raise the depth the orchestrator picked, never
+lower it. Deliberately not spelled out here: this heading is inside the file the depth
+parser reads, and an example would be indistinguishable from a real request.
 """
 
 

@@ -26,6 +26,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 from pydantic import ValidationError
 
+from orchestra.depth import choose_depth
 from orchestra.prompts.loader import render
 from orchestra.runners.base import BaseRunner
 from orchestra.runners.claude_code import ClaudeRunner
@@ -35,6 +36,7 @@ from orchestra.schemas import (
     DEFAULT_MAX_ITERATIONS,
     AgentSpec,
     Artifact,
+    Effort,
     RunnerResult,
     Verdict,
     WorkItemState,
@@ -226,8 +228,11 @@ def build_work_item_graph(
         inv_iteration: int,
         impl_iteration: int,
         expect_json: bool = True,
+        spec_patch: dict | None = None,
     ) -> RunnerResult:
-        spec = AgentSpec(**state["agent_specs"][role])
+        # The patch is applied to the staffed spec, not to state: staffing is the
+        # operator's standing decision, and a per-call choice must not overwrite it.
+        spec = AgentSpec(**{**state["agent_specs"][role], **(spec_patch or {})})
         bundle = render(
             role,
             spec.vendor,
@@ -414,6 +419,22 @@ def build_work_item_graph(
         }
         return _persist(state, config, update)
 
+    def _review_depth(state: WorkItemState, iteration: int) -> Effort | None:
+        """How deeply this review thinks: from the size of the change it is reviewing,
+        raised by the implementer's marker, clamped to the staffed effort.
+
+        Both inputs are read from disk rather than state — the diff is the artifact
+        `implement` just wrote, and the notes are whatever the agent left there. Neither
+        belongs in the checkpoint.
+        """
+        diff = _item_dir(state) / f"diff.v{iteration}.patch"
+        notes = dev_notes_path(_cwd(state))
+        return choose_depth(
+            diff.read_text(encoding="utf-8") if diff.exists() else "",
+            notes=notes.read_text(encoding="utf-8") if notes.exists() else "",
+            ceiling=AgentSpec(**state["agent_specs"]["code_review"]).effort,
+        )
+
     def code_review(state: WorkItemState, config: RunnableConfig) -> dict:
         it = state["implementation_iteration"]
         name = f"code_review.v{it}.json"
@@ -424,6 +445,7 @@ def build_work_item_graph(
             out_name=name,
             inv_iteration=state.get("investigation_iteration") or 0,
             impl_iteration=it,
+            spec_patch={"effort": _review_depth(state, it)},
         )
         verdict = _verdict_of(result)
         (_item_dir(state) / name).write_text(json.dumps(verdict, indent=2), encoding="utf-8")

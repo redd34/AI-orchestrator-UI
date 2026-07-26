@@ -907,3 +907,94 @@ def test_the_notes_file_survives_a_rejection_round(repo, tmp_path):
     graph.invoke(_state(repo, tmp_path), {"configurable": {"thread_id": "t-notes-survives"}})
     assert not scripted, "the loop did not reach its second implementation round"
     assert _notes_file(tmp_path).read_text().count("unsure about the retry path") == 2
+
+
+# ---------------------------------------------------------------------------
+# review depth
+# ---------------------------------------------------------------------------
+
+
+def _review_effort(stub) -> object:
+    (call,) = [c for c in stub.calls if role_of(c) == "code_review"]
+    return call.spec.effort
+
+
+def test_a_small_diff_gets_a_shallow_review(repo, tmp_path):
+    """The point of the whole exercise: a one-line fix must not buy the same review as a
+    thousand-line change."""
+    graph, stub = _graph([REPORT, APPROVE, REPORT, APPROVE])
+    graph.invoke(_state(repo, tmp_path), {"configurable": {"thread_id": "t-depth-small"}})
+    assert _review_effort(stub) == "low"
+
+
+def test_a_large_diff_gets_the_default_rung(repo, tmp_path):
+    scripted = [REPORT, APPROVE, REPORT, APPROVE]
+
+    class Bulky(BaseRunner):
+        vendor = "stub"
+
+        def build_argv(self, spec, bundle, cwd, tmpdir):
+            raise RunnerError("no processes")
+
+        def __init__(self):
+            self.calls = []
+
+        def run(self, spec, bundle, cwd, *, expect_json=True, log_prefix=None, meta=None):
+            self.calls.append(RecordedCall(spec=spec, bundle=bundle, cwd=Path(cwd)))
+            if "Approved investigation (implement this)" in bundle.user:
+                (Path(cwd) / "big.py").write_text("".join(f"x = {i}\n" for i in range(600)))
+            payload = scripted.pop(0)
+            return RunnerResult(ok=True, raw_stdout=json.dumps(payload), parsed=payload)
+
+    runner = Bulky()
+    graph = build_work_item_graph(checkpointer=InMemorySaver(), runner_factory=lambda spec: runner)
+    graph.invoke(_state(repo, tmp_path), {"configurable": {"thread_id": "t-depth-big"}})
+    assert _review_effort(runner) is None
+
+
+def test_the_implementers_marker_raises_the_depth(repo, tmp_path):
+    scripted = [REPORT, APPROVE, REPORT, APPROVE]
+
+    class Marker(BaseRunner):
+        vendor = "stub"
+
+        def build_argv(self, spec, bundle, cwd, tmpdir):
+            raise RunnerError("no processes")
+
+        def __init__(self):
+            self.calls = []
+
+        def run(self, spec, bundle, cwd, *, expect_json=True, log_prefix=None, meta=None):
+            self.calls.append(RecordedCall(spec=spec, bundle=bundle, cwd=Path(cwd)))
+            if "Approved investigation (implement this)" in bundle.user:
+                notes = _notes_file(tmp_path)
+                notes.write_text(notes.read_text() + "\n<!-- depth: medium -->\n")
+            payload = scripted.pop(0)
+            return RunnerResult(ok=True, raw_stdout=json.dumps(payload), parsed=payload)
+
+    runner = Marker()
+    graph = build_work_item_graph(checkpointer=InMemorySaver(), runner_factory=lambda spec: runner)
+    graph.invoke(_state(repo, tmp_path), {"configurable": {"thread_id": "t-depth-marker"}})
+    assert _review_effort(runner) == "medium"
+
+
+def test_the_staffed_effort_is_the_ceiling(repo, tmp_path):
+    """A tiny diff still cannot buy *more* than the operator staffed, and a role staffed
+    at "low" is not raised to medium by a marker."""
+    graph, stub = _graph([REPORT, APPROVE, REPORT, APPROVE])
+    state = _state(repo, tmp_path)
+    state["agent_specs"]["code_review"] = {"vendor": "stub", "effort": "low"}
+    graph.invoke(state, {"configurable": {"thread_id": "t-depth-ceiling"}})
+    assert _review_effort(stub) == "low"
+
+
+def test_depth_does_not_touch_the_other_roles(repo, tmp_path):
+    """The ladder applies to code_review only — the investigation loop keeps its staffing."""
+    graph, stub = _graph([REPORT, APPROVE, REPORT, APPROVE])
+    state = _state(repo, tmp_path)
+    for role in ("investigate", "investigation_review", "implement"):
+        state["agent_specs"][role] = {"vendor": "stub", "effort": "high"}
+    graph.invoke(state, {"configurable": {"thread_id": "t-depth-others"}})
+    for role in ("investigate", "investigation_review", "implement"):
+        (call,) = [c for c in stub.calls if role_of(c) == role]
+        assert call.spec.effort == "high", role
