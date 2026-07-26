@@ -122,7 +122,9 @@ TEMPLATES: dict[str, dict[str, Any]] = {
         "title": "Two reviewers — correctness, then security",
         "description": (
             "One implementation, reviewed twice by different vendors with different briefs. "
-            "Either can send the work back; each rejection re-runs the implementation."
+            "Either can send the work back; each rejection re-runs the implementation. The "
+            "security pass is staffed with Cursor, whose runner flags are unverified — swap "
+            "it to codex if that bites."
         ),
         "stages": [
             {"id": "investigate", "role": "investigate", "agent": CLAUDE},
