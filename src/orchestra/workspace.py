@@ -37,6 +37,74 @@ def _branch_exists(repo: Path, branch: str) -> bool:
     return proc.returncode == 0
 
 
+# The two agents' private channel inside the worktree. `dev_notes.md` lives here, and
+# the whole directory is excluded so nothing written to it can reach a diff or a commit.
+NOTES_DIR = "local"
+NOTES_FILE = "dev_notes.md"
+
+
+NOTES_HEADING = """# Dev notes
+
+A shared scratchpad for the implementer and the reviewer. Git never sees it.
+
+Append; never rewrite or delete what the other agent wrote. Sign each entry with the
+role and iteration that wrote it, e.g. `## implement v2`.
+
+The implementer may ask for a deeper review by putting a marker on its own line:
+`<!-- depth: medium -->`. It can only raise the depth the orchestrator picked, never
+lower it.
+"""
+
+
+def dev_notes_path(worktree: Path) -> Path:
+    return Path(worktree) / NOTES_DIR / NOTES_FILE
+
+
+def ensure_dev_notes(worktree: Path) -> Path:
+    """Create the notes file with its heading if it is not there yet, and return it.
+
+    The orchestrator owns creation so neither agent has to handle "does it exist yet".
+    Create-if-missing, never rewrite: the file is the record of an exchange that spans
+    every round of the loop, and this runs again before each one.
+    """
+    path = dev_notes_path(worktree)
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(NOTES_HEADING, encoding="utf-8")
+    return path
+
+
+def _exclude_notes_dir(wt_path: Path) -> None:
+    """Keep `local/` out of git without touching a tracked file.
+
+    `.git/info/exclude` and not `.gitignore`: the operator's ignore file is theirs, is
+    tracked, and would carry our bookkeeping into their history. capture_diff stages
+    everything before diffing, so an unexcluded notes file would land in the artifact the
+    reviewer reads and then in the finalize commit.
+
+    Idempotent because ensure_worktree re-runs on every interrupt resume — a bare append
+    would grow this file once per resume, forever.
+    """
+    proc = subprocess.run(
+        ["git", "rev-parse", "--path-format=absolute", "--git-path", "info/exclude"],
+        cwd=str(wt_path),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return
+    exclude = Path(proc.stdout.strip())
+    entry = f"{NOTES_DIR}/"
+    existing = exclude.read_text(encoding="utf-8") if exclude.exists() else ""
+    if entry in existing.splitlines():
+        return
+    exclude.parent.mkdir(parents=True, exist_ok=True)
+    prefix = "" if not existing or existing.endswith("\n") else "\n"
+    with exclude.open("a", encoding="utf-8") as fh:
+        fh.write(f"{prefix}{entry}\n")
+
+
 def worktree_path(runs_root: Path, run_id: str, item_id: str) -> Path:
     return Path(runs_root).resolve() / run_id / item_id / "worktree"
 
@@ -58,7 +126,10 @@ def ensure_worktree(
     path = worktree_path(runs_root, run_id, item_id)
 
     if (path / ".git").exists():
-        # Ours already, with the agent's work in it. Touching it is the bug we are avoiding.
+        # Ours already, with the agent's work in it. Touching it is the bug we are avoiding —
+        # the exclude entry is the one exception, because it is idempotent and because a
+        # worktree created before the notes channel existed still needs it.
+        _exclude_notes_dir(path)
         return Worktree(path=path, branch=branch)
 
     # A crashed run can leave the registry pointing at a directory that no longer exists;
@@ -75,6 +146,7 @@ def ensure_worktree(
     else:
         _git(repo, "worktree", "add", "-b", branch, str(path), base_ref)
 
+    _exclude_notes_dir(path)
     return Worktree(path=path, branch=branch)
 
 

@@ -44,6 +44,8 @@ from orchestra.workspace import (
     Worktree,
     capture_diff,
     commit_worktree,
+    dev_notes_path,
+    ensure_dev_notes,
     ensure_worktree,
     worktree_path,
 )
@@ -62,6 +64,11 @@ def _default_runner_factory(spec: AgentSpec) -> BaseRunner:
         return RUNNERS[spec.vendor]()
     except KeyError:
         raise ValueError(f"no runner for vendor {spec.vendor!r}") from None
+
+
+def _cwd(state: WorkItemState) -> Path:
+    """Where an agent for this item runs. The worktree once setup has been through."""
+    return Path(state.get("worktree_path") or state["target_repo"])
 
 
 def _item_dir(state: WorkItemState) -> Path:
@@ -178,6 +185,11 @@ def _ctx(
             "prior_investigation": (
                 str(d / f"investigation.v{inv_iteration - 1}.md") if inv_iteration > 1 else ""
             ),
+            # The implementer/reviewer channel. Inside the worktree, so the path is
+            # stable across every round of the loop, and git-excluded so it never
+            # reaches a diff. Both loop roles are given it; the file is created by
+            # the orchestrator before the first `implement` call.
+            "dev_notes": str(dev_notes_path(_cwd(state))),
         },
         "prior_verdict": _prior_verdict(state),
     }
@@ -228,7 +240,7 @@ def build_work_item_graph(
             ),
             override=state.get("prompt_overrides", {}).get(role),
         )
-        cwd = Path(state.get("worktree_path") or state["target_repo"])
+        cwd = _cwd(state)
         log_prefix = _item_dir(state) / "logs" / f"{role}.v{iteration}"
         return factory(spec).run(
             spec,
@@ -376,6 +388,9 @@ def build_work_item_graph(
     def implement(state: WorkItemState, config: RunnableConfig) -> dict:
         it = state.get("implementation_iteration", 0) + 1
         name = f"diff.v{it}.patch"
+        # Before the call, not after: the prompt hands the implementer this path and
+        # tells it to write there, and an agent should not have to create it first.
+        ensure_dev_notes(_cwd(state))
         result = _call(
             state,
             "implement",

@@ -836,3 +836,74 @@ def test_finalize_commits_the_work_onto_the_branch(repo, tmp_path):
         ["git", "show", "--name-only", "--format=", "HEAD"], cwd=wt, capture_output=True, text=True
     ).stdout.split()
     assert "feature.py" in names, "the change is not on the branch"
+
+
+# ---------------------------------------------------------------------------
+# the notes channel
+# ---------------------------------------------------------------------------
+
+
+def _notes_file(tmp_path):
+    return _item_dir(tmp_path) / "worktree" / "local" / "dev_notes.md"
+
+
+def test_the_notes_file_exists_before_the_first_implement_call(repo, tmp_path):
+    """The orchestrator creates it so neither agent has to handle "does it exist yet"."""
+    seen: list[bool] = []
+
+    class Watcher(BaseRunner):
+        vendor = "stub"
+
+        def build_argv(self, spec, bundle, cwd, tmpdir):
+            raise RunnerError("no processes")
+
+        def run(self, spec, bundle, cwd, *, expect_json=True, log_prefix=None, meta=None):
+            if "Approved investigation (implement this)" in bundle.user:
+                seen.append(_notes_file(tmp_path).exists())
+            payload = APPROVE if expect_json else REPORT
+            return RunnerResult(ok=True, raw_stdout=json.dumps(payload), parsed=payload)
+
+    graph = build_work_item_graph(
+        checkpointer=InMemorySaver(), runner_factory=lambda spec: Watcher()
+    )
+    graph.invoke(_state(repo, tmp_path), {"configurable": {"thread_id": "t-notes-exists"}})
+    assert seen == [True], "implement was called before the notes file existed"
+    assert _notes_file(tmp_path).read_text().startswith("# Dev notes")
+
+
+def test_both_loop_roles_are_told_where_the_notes_live(repo, tmp_path):
+    """The channel is worthless if only one end knows the path."""
+    graph, stub = _graph([REPORT, APPROVE, REPORT, APPROVE])
+    graph.invoke(_state(repo, tmp_path), {"configurable": {"thread_id": "t-notes-ctx"}})
+    expected = str(_notes_file(tmp_path))
+    for role in ("implement", "code_review"):
+        (call,) = [c for c in stub.calls if role_of(c) == role]
+        assert expected in call.bundle.user, f"{role} was not given the notes path"
+
+
+def test_the_notes_file_survives_a_rejection_round(repo, tmp_path):
+    """Both voices accumulate across the loop. A create that did not check first would
+    erase the exchange at the top of every round — the one thing the channel is for."""
+    scripted = [REPORT, APPROVE, REPORT, REJECT, REPORT, APPROVE]
+
+    class Scribbler(BaseRunner):
+        """Stands in for the agents: writes a note the first time it implements."""
+
+        vendor = "stub"
+
+        def build_argv(self, spec, bundle, cwd, tmpdir):
+            raise RunnerError("no processes")
+
+        def run(self, spec, bundle, cwd, *, expect_json=True, log_prefix=None, meta=None):
+            payload = scripted.pop(0)
+            if "Approved investigation (implement this)" in bundle.user:
+                notes = _notes_file(tmp_path)
+                notes.write_text(notes.read_text() + "\n- unsure about the retry path\n")
+            return RunnerResult(ok=True, raw_stdout=json.dumps(payload), parsed=payload)
+
+    graph = build_work_item_graph(
+        checkpointer=InMemorySaver(), runner_factory=lambda spec: Scribbler()
+    )
+    graph.invoke(_state(repo, tmp_path), {"configurable": {"thread_id": "t-notes-survives"}})
+    assert not scripted, "the loop did not reach its second implementation round"
+    assert _notes_file(tmp_path).read_text().count("unsure about the retry path") == 2
