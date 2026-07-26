@@ -233,16 +233,21 @@ def build_work_item_graph(
         # The patch is applied to the staffed spec, not to state: staffing is the
         # operator's standing decision, and a per-call choice must not overwrite it.
         spec = AgentSpec(**{**state["agent_specs"][role], **(spec_patch or {})})
+        ctx = _ctx(
+            state,
+            iteration=iteration,
+            out_name=out_name,
+            inv_iteration=inv_iteration,
+            impl_iteration=impl_iteration,
+        )
+        # The effort this call actually runs at, in the words a prompt can use. A role
+        # told to work "at the given level" has to be told the level, and `None` — the
+        # rung where no flag is passed — has no written form of its own.
+        ctx["depth"] = spec.effort or "default"
         bundle = render(
             role,
             spec.vendor,
-            _ctx(
-                state,
-                iteration=iteration,
-                out_name=out_name,
-                inv_iteration=inv_iteration,
-                impl_iteration=impl_iteration,
-            ),
+            ctx,
             override=state.get("prompt_overrides", {}).get(role),
         )
         cwd = _cwd(state)

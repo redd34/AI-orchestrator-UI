@@ -16,6 +16,7 @@ CTX = {
         "dev_notes": "/tmp/wt/local/dev_notes.md",
     },
     "prior_verdict": None,
+    "depth": "medium",
 }
 
 ROLES = ("investigate", "investigation_review", "implement", "code_review")
@@ -177,9 +178,15 @@ def test_vendor_override_file_wins_when_present():
     assert resolve_prompt_file("investigate", "codex").name == "investigate.md"
 
 
-def test_no_vendor_specific_files_are_shipped():
-    """Only the hook exists; a vendor file is added when a vendor demonstrably needs one."""
-    assert [p.name for p in PROMPTS_DIR.glob("*.*.md")] == []
+def test_only_the_vendor_files_a_vendor_demonstrably_needs_are_shipped():
+    """A vendor file is added when a vendor demonstrably needs one, never as a default.
+
+    `code_review.claude.md` is the one that earned it: the `code-review` skill is a Claude
+    plugin and reports through a tool call the orchestrator cannot see, so a Claude
+    reviewer needs instructions a Codex reviewer must not get. Adding to this list is a
+    decision, not a tidy-up — every entry is a prompt that stops tracking `code_review.md`.
+    """
+    assert sorted(p.name for p in PROMPTS_DIR.glob("*.*.md")) == ["code_review.claude.md"]
 
 
 def test_state_override_is_appended_to_system():
@@ -327,3 +334,40 @@ def test_an_unknown_role_names_every_directory_it_looked_in(tmp_path, monkeypatc
     monkeypatch.setenv(PROMPTS_PATH_ENV, str(tmp_path))
     with pytest.raises(FileNotFoundError, match=str(tmp_path)):
         resolve_prompt_file("nope", "claude")
+
+
+# ---------------------------------------------------------------------------
+# the vendor-specific reviewer
+# ---------------------------------------------------------------------------
+
+
+def test_a_claude_reviewer_gets_the_skill_prompt_and_a_codex_one_does_not():
+    """The `code-review` skill is Claude-only. Localising it to a vendor file is what
+    keeps Codex reviewers working if the skill ever changes shape."""
+    assert resolve_prompt_file("code_review", "claude").name == "code_review.claude.md"
+    assert resolve_prompt_file("code_review", "codex").name == "code_review.md"
+    assert resolve_prompt_file("code_review", "cursor").name == "code_review.md"
+
+
+def test_the_claude_reviewer_is_told_to_use_the_skill_at_the_chosen_level():
+    system = render("code_review", "claude", CTX).system
+    assert "code-review:code-review" in system
+
+
+def test_the_claude_reviewer_is_told_the_json_contract_still_governs():
+    """The skill reports through a ReportFindings tool call; the orchestrator parses JSON
+    from stdout. A reviewer that used the skill's normal reporting mode would print
+    nothing parseable and cost a whole loop iteration."""
+    bundle = render("code_review", "claude", CTX)
+    text = bundle.system + bundle.user
+    assert "ReportFindings" in text
+    assert "stdout" in text
+
+
+def test_the_claude_reviewer_is_forbidden_from_editing_anything_but_the_notes():
+    system = render("code_review", "claude", CTX).system
+    assert CTX["paths"]["dev_notes"] in system + render("code_review", "claude", CTX).user
+
+
+def test_the_claude_reviewer_still_gets_the_verdict_contract():
+    assert "resolved_from_prior" in render("code_review", "claude", CTX).user
