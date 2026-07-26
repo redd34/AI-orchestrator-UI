@@ -30,7 +30,9 @@ REPORT = {"path": "out.md", "summary": "did the thing", "confidence": "high"}
 _ROLE_MARKERS = {
     "investigate": "Report your investigation as markdown",
     "investigation_review": "Read the investigation at",
-    "implement": "Approved investigation (implement this)",
+    # Unconditional in the prompt: the "Approved investigation" line is inside an
+    # {% if %}, so a pipeline with no investigate stage would not match it.
+    "implement": "Worktree (edit files here)",
     "code_review": "Diff under review:",
 }
 
@@ -840,3 +842,284 @@ def test_finalize_commits_the_work_onto_the_branch(repo, tmp_path):
         ["git", "show", "--name-only", "--format=", "HEAD"], cwd=wt, capture_output=True, text=True
     ).stdout.split()
     assert "feature.py" in names, "the change is not on the branch"
+
+
+# ---------------------------------------------------------------------------
+# custom pipelines: the order, the staffing and the per-stage ask are yours
+# ---------------------------------------------------------------------------
+
+STUB = {"vendor": "stub"}
+STUB_WRITE = {"vendor": "stub", "sandbox": "workspace-write"}
+
+
+def _tdd_pipeline():
+    """Two implementation stages with different briefs, one reviewer of the second.
+
+    The shape that motivated pipelines: one prompt role, asked twice for different parts
+    of the job, with the loop belonging to the second stage alone.
+    """
+    return [
+        {
+            "id": "write_tests",
+            "role": "implement",
+            "agent": STUB_WRITE,
+            "writes": True,
+            "instruction": "Write ONLY the failing tests. No production code.",
+        },
+        {
+            "id": "make_them_pass",
+            "role": "implement",
+            "agent": STUB_WRITE,
+            "writes": True,
+            "instruction": "The tests are the specification. Do not edit them.",
+        },
+        {
+            "id": "code_review",
+            "role": "code_review",
+            "agent": STUB,
+            "reviews": "make_them_pass",
+        },
+    ]
+
+
+def test_a_custom_pipeline_runs_its_stages_in_order(repo, tmp_path):
+    graph, stub = _graph([REPORT, REPORT, APPROVE])
+    cfg = {"configurable": {"thread_id": "t-pipe-order"}}
+    result = graph.invoke(_state(repo, tmp_path, pipeline=_tdd_pipeline()), cfg)
+
+    assert result["status"] == "done"
+    assert stub.call_count == 3
+    assert _names(result) == [
+        "write_tests.diff.v1.patch",
+        "make_them_pass.diff.v1.patch",
+        "code_review.v1.json",
+    ]
+    # Artifacts are named after the stage, and both writers produced their own report and
+    # their own diff — the same role twice, kept apart.
+    d = _item_dir(tmp_path)
+    for name in ("write_tests.v1.md", "make_them_pass.v1.md", "code_review.v1.json"):
+        assert (d / name).exists(), name
+
+
+def test_each_stages_instruction_reaches_only_that_stages_prompt(repo, tmp_path):
+    """The per-stage ask is the feature: one role, two different jobs."""
+    graph, stub = _graph([REPORT, REPORT, APPROVE])
+    graph.invoke(
+        _state(repo, tmp_path, pipeline=_tdd_pipeline()),
+        {"configurable": {"thread_id": "t-pipe-instruction"}},
+    )
+    first, second, review = (call.bundle.user for call in stub.calls)
+    assert "Write ONLY the failing tests" in first
+    assert "Do not edit them" not in first
+    assert "Do not edit them" in second
+    assert "Write ONLY the failing tests" not in second
+    assert "Write ONLY the failing tests" not in review
+    # It arrives as its own labelled section rather than merged into the role's prose, and
+    # before the output contract, which is the last thing an agent reads.
+    assert "## What this stage is asking you for" in first
+    assert first.index("asking you for") < first.index("Output contract")
+
+
+def test_a_rejection_returns_to_the_stage_the_reviewer_names(repo, tmp_path):
+    """Not to the previous stage: `write_tests` must not re-run when the fix is rejected."""
+    graph, stub = _graph([REPORT, REPORT, REJECT, REPORT, APPROVE])
+    cfg = {"configurable": {"thread_id": "t-pipe-loop"}}
+    result = graph.invoke(_state(repo, tmp_path, pipeline=_tdd_pipeline()), cfg)
+
+    assert result["status"] == "done"
+    assert result["iterations"] == {"write_tests": 1, "make_them_pass": 2}
+    assert _names(result) == [
+        "write_tests.diff.v1.patch",
+        "make_them_pass.diff.v1.patch",
+        "code_review.v1.json",
+        "make_them_pass.diff.v2.patch",
+        "code_review.v2.json",
+    ]
+
+
+def test_two_reviewers_of_one_producer_both_get_a_veto(repo, tmp_path):
+    """Each reviews the same diff with its own brief; either one sends it back."""
+    pipeline = [
+        {"id": "build", "role": "implement", "agent": STUB_WRITE, "writes": True},
+        {
+            "id": "correctness",
+            "role": "code_review",
+            "agent": STUB,
+            "reviews": "build",
+            "instruction": "Correctness and tests only.",
+        },
+        {
+            "id": "security",
+            "role": "code_review",
+            "agent": STUB,
+            "reviews": "build",
+            "instruction": "Security only.",
+        },
+    ]
+    # The security reviewer rejects what correctness approved, so the whole loop re-runs.
+    graph, stub = _graph([REPORT, APPROVE, REJECT, REPORT, APPROVE, APPROVE])
+    cfg = {"configurable": {"thread_id": "t-pipe-two-reviewers"}}
+    result = graph.invoke(_state(repo, tmp_path, pipeline=pipeline), cfg)
+
+    assert result["status"] == "done"
+    assert stub.call_count == 6
+    assert _names(result) == [
+        "build.diff.v1.patch",
+        "correctness.v1.json",
+        "security.v1.json",
+        "build.diff.v2.patch",
+        "correctness.v2.json",
+        "security.v2.json",
+    ]
+    # Both reviewers share the producer's counter, so v2 of each pairs with build v2.
+    assert result["iterations"] == {"build": 2}
+
+
+def test_a_stage_gate_fires_only_when_the_run_lists_its_name(repo, tmp_path):
+    """One pipeline, two runs: the gate name is on the stage, the decision to honour it
+    is the run's. That is what stops a gated pipeline needing a second, ungated copy."""
+    pipeline = [
+        {"id": "build", "role": "implement", "agent": STUB_WRITE, "writes": True},
+        {"id": "check", "role": "code_review", "agent": STUB, "reviews": "build", "gate": "final"},
+    ]
+    graph, _ = _graph([REPORT, APPROVE])
+    ungated = graph.invoke(
+        _state(repo, tmp_path, pipeline=pipeline, gates=[]),
+        {"configurable": {"thread_id": "t-pipe-ungated"}},
+    )
+    assert ungated["status"] == "done"
+    assert "__interrupt__" not in ungated
+
+    graph, _ = _graph([REPORT, APPROVE])
+    gated = graph.invoke(
+        _state(repo, tmp_path, pipeline=pipeline, gates=["final"]),
+        {"configurable": {"thread_id": "t-pipe-gated"}},
+    )
+    payload = gated["__interrupt__"][0].value
+    assert payload["gate"] == "final"
+    assert payload["stage"] == "check"
+    assert gated["status"] == "awaiting_gate"
+
+
+def test_an_exhausted_custom_loop_grants_more_to_that_loop_only(repo, tmp_path):
+    pipeline = _tdd_pipeline()
+    graph, _ = _graph([REPORT, REPORT, REJECT, REPORT, REJECT, REPORT, APPROVE])
+    cfg = {"configurable": {"thread_id": "t-pipe-exhausted"}}
+    paused = graph.invoke(_state(repo, tmp_path, pipeline=pipeline, max_iterations=1), cfg)
+    payload = paused["__interrupt__"][0].value
+    assert payload["kind"] == "loop_exhausted"
+    assert payload["stage"] == "code_review"
+    assert payload["reviews"] == "make_them_pass"
+
+    done = graph.invoke(Command(resume={"decision": "more", "extra": 2}), cfg)
+    # Granted to the loop that ran out, keyed by its producer — not to the run at large.
+    assert done["extra_iterations"] == {"make_them_pass": 2}
+    assert done["status"] == "done"
+    assert done["iterations"] == {"write_tests": 1, "make_them_pass": 3}
+
+
+def test_accept_at_an_exhausted_custom_loop_clears_the_whole_loop(repo, tmp_path):
+    """Past the reviewer, not merely past the stage that was running: otherwise the item
+    lands straight back in the reviewer it was just released from."""
+    pipeline = [
+        {"id": "build", "role": "implement", "agent": STUB_WRITE, "writes": True},
+        {"id": "first", "role": "code_review", "agent": STUB, "reviews": "build"},
+        {"id": "second", "role": "code_review", "agent": STUB, "reviews": "build"},
+    ]
+    graph, stub = _graph([REPORT, REJECT])
+    cfg = {"configurable": {"thread_id": "t-pipe-accept"}}
+    graph.invoke(_state(repo, tmp_path, pipeline=pipeline, max_iterations=1), cfg)
+    done = graph.invoke(Command(resume={"decision": "accept"}), cfg)
+    assert done["status"] == "done"
+    # `second` never ran: accepting overrode the loop, and the second reviewer belongs to it.
+    assert stub.call_count == 2
+
+
+def test_a_killed_stage_retries_the_same_stage(repo, tmp_path):
+    pipeline = _tdd_pipeline()
+    boom = RunnerResult(ok=False, raw_stdout="", error="killed")
+    runner = ScriptedRunner([REPORT, boom, REPORT, APPROVE])
+    graph = build_work_item_graph(checkpointer=InMemorySaver(), runner_factory=lambda spec: runner)
+    cfg = {"configurable": {"thread_id": "t-pipe-killed"}}
+    # The marker names the stage, which is how a kill is told from a timeout.
+    item_dir = _item_dir(tmp_path)
+    item_dir.mkdir(parents=True, exist_ok=True)
+    (item_dir / "control.json").write_text(
+        json.dumps({"action": "interrupt", "stage": "make_them_pass", "iteration": 1})
+    )
+    paused = graph.invoke(_state(repo, tmp_path, pipeline=pipeline), cfg)
+    payload = paused["__interrupt__"][0].value
+    assert payload["kind"] == "killed"
+    assert payload["stage"] == "make_them_pass"
+
+    done = graph.invoke(Command(resume={"decision": "retry"}), cfg)
+    assert done["status"] == "done"
+    assert runner.call_count == 4
+
+
+def test_a_marker_naming_a_different_stage_is_ignored(repo, tmp_path):
+    """Two stages can share a role, so the marker is scoped to the stage id."""
+    boom = RunnerResult(ok=False, raw_stdout="", error="timed out")
+    # The failed writer still advances to its reviewer, which rejects the report that was
+    # never written — one ordinary round of the loop, exactly as a timeout has always cost.
+    runner = ScriptedRunner([REPORT, boom, REJECT, REPORT, APPROVE])
+    graph = build_work_item_graph(checkpointer=InMemorySaver(), runner_factory=lambda spec: runner)
+    item_dir = _item_dir(tmp_path)
+    item_dir.mkdir(parents=True, exist_ok=True)
+    (item_dir / "control.json").write_text(
+        json.dumps({"action": "interrupt", "stage": "write_tests", "iteration": 1})
+    )
+    result = graph.invoke(
+        _state(repo, tmp_path, pipeline=_tdd_pipeline()),
+        {"configurable": {"thread_id": "t-pipe-wrong-marker"}},
+    )
+    # The failure was `make_them_pass`; the marker aimed at `write_tests`, so this is an
+    # ordinary failed call — one more round of the loop, no pause.
+    assert "__interrupt__" not in result
+    assert result["status"] == "done"
+
+
+def test_a_pipeline_may_name_a_role_that_ships_no_reviewer_contract(repo, tmp_path):
+    """`reviews` decides the output contract, not a hardcoded list of review roles.
+
+    A stage using the `investigate` prompt to review something is odd but legal, and it
+    must be asked for a Verdict — otherwise the loader's guess about the role name decides
+    the contract and a custom review stage silently gets the report one.
+    """
+    pipeline = [
+        {"id": "build", "role": "implement", "agent": STUB_WRITE, "writes": True},
+        {"id": "second_opinion", "role": "investigate", "agent": STUB, "reviews": "build"},
+    ]
+    graph, stub = _graph([REPORT, APPROVE])
+    result = graph.invoke(
+        _state(repo, tmp_path, pipeline=pipeline),
+        {"configurable": {"thread_id": "t-pipe-contract"}},
+    )
+    assert result["status"] == "done"
+    assert "single JSON object" in stub.calls[1].bundle.user
+    assert (_item_dir(tmp_path) / "second_opinion.v1.json").exists()
+
+
+def test_a_pipeline_is_resolved_once_and_survives_a_replay(repo, tmp_path):
+    """The cursor indexes the list the item started with, so the list must not change."""
+    pipeline = _tdd_pipeline()
+    graph, _ = _graph([REPORT, REPORT, APPROVE])
+    cfg = {"configurable": {"thread_id": "t-pipe-sticky"}}
+    state = _state(repo, tmp_path, pipeline=pipeline, gates=[])
+    graph.invoke(state, cfg)
+    stored = graph.get_state(cfg).values["pipeline"]
+    assert [s["id"] for s in stored] == ["write_tests", "make_them_pass", "code_review"]
+
+
+def test_a_thread_with_no_pipeline_rebuilds_the_default(repo, tmp_path):
+    """A run checkpointed before pipelines existed still says what it was doing.
+
+    Its `agent_specs` and the item's `skip_investigation` are enough to rebuild the
+    pipeline it was on, which is what lets it resume rather than fail at the first node.
+    """
+    graph, stub = _graph([REPORT, APPROVE])
+    state = _state(repo, tmp_path)
+    state["item"]["skip_investigation"] = True
+    result = graph.invoke(state, {"configurable": {"thread_id": "t-pipe-legacy"}})
+    assert [s["id"] for s in result["pipeline"]] == ["implement", "code_review"]
+    assert [role_of(c) for c in stub.calls] == ["implement", "code_review"]

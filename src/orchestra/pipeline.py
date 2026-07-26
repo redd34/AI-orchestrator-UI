@@ -126,7 +126,7 @@ def parse(raw: Any) -> list[Stage]:
         try:
             stages.append(Stage(**entry))
         except ValidationError as exc:
-            named = entry.get("id") or f"#{index}"
+            named = repr(entry.get("id")) if entry.get("id") else f"#{index}"
             raise PipelineError(f"stage {named}: {exc}") from None
     return stages
 
@@ -152,6 +152,11 @@ def validate(raw: Any, *, check_prompts: bool = False) -> list[Stage]:
     for index, stage in enumerate(stages):
         if stage.reviews is None:
             continue
+        if stage.reviews == stage.id:
+            raise PipelineError(
+                f"stage {stage.id!r} reviews itself — point it at the stage that produces "
+                f"the work it judges"
+            )
         target = seen.get(stage.reviews)
         if target is None:
             raise PipelineError(
@@ -168,8 +173,11 @@ def validate(raw: Any, *, check_prompts: bool = False) -> list[Stage]:
                 f"point it at the stage that produces the work"
             )
 
-    if not any(not stage.is_review for stage in stages):
-        raise PipelineError("a pipeline needs at least one stage that is not a reviewer")
+    # No "at least one producer" check: the four rules above already guarantee one. A
+    # reviewer's target must exist, run earlier, not be itself and not be a reviewer, so
+    # the first stage of any pipeline that passes them is a producer. A separate check
+    # would be unreachable, and `tests/test_pipeline.py` pins that reasoning rather than
+    # the dead branch.
 
     if check_prompts:
         _check_prompts(stages)

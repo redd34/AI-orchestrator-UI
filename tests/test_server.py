@@ -598,3 +598,216 @@ def test_index_served(client):
 def test_static_assets_served(client):
     assert client.get("/static/app.js").status_code == 200
     assert client.get("/static/app.css").status_code == 200
+
+
+# ---------------------------------------------------------------------------
+# the pipeline builder's two endpoints
+# ---------------------------------------------------------------------------
+
+
+def test_vocabulary_comes_from_the_schemas_not_a_second_copy(client):
+    """The page holds no vendor list of its own, so this is the one that has to be right."""
+    from typing import get_args
+
+    from orchestra.schemas import BUILTIN_ROLES, Effort, Sandbox, Vendor
+
+    body = client.get("/api/vocabulary").json()
+    assert body["efforts"] == list(get_args(Effort))
+    assert body["sandboxes"] == list(get_args(Sandbox))
+    assert body["roles"] == list(BUILTIN_ROLES)
+    # "stub" is a test runner; offering it in a launch form would be offering a no-op run.
+    assert "stub" not in body["vendors"]
+    assert set(body["vendors"]) == set(get_args(Vendor)) - {"stub"}
+    assert body["default_pipeline"][0]["id"] == "investigate"
+    assert {t["name"] for t in body["templates"]} >= {"standard", "quick", "tdd"}
+
+
+def test_validate_reports_a_usable_pipeline_with_its_summary(client):
+    body = client.post(
+        "/api/pipeline/validate",
+        json=[
+            {
+                "id": "build",
+                "role": "implement",
+                "writes": True,
+                "agent": {"vendor": "claude", "sandbox": "workspace-write"},
+            },
+            {
+                "id": "check",
+                "role": "code_review",
+                "reviews": "build",
+                "agent": {"vendor": "codex"},
+            },
+        ],
+    ).json()
+    assert body["ok"] is True
+    assert body["summary"] == "build(claude) → check(codex)⇄"
+
+
+def test_validate_explains_a_broken_pipeline_rather_than_erroring(client):
+    """It is called per keystroke: a 500 mid-edit would look like the server falling over."""
+    response = client.post(
+        "/api/pipeline/validate",
+        json=[
+            {"id": "early", "role": "code_review", "reviews": "late", "agent": {"vendor": "codex"}},
+            {
+                "id": "late",
+                "role": "implement",
+                "writes": True,
+                "agent": {"vendor": "claude", "sandbox": "workspace-write"},
+            },
+        ],
+    )
+    assert response.status_code == 200
+    assert response.json()["ok"] is False
+    assert "runs after it" in response.json()["error"]
+
+
+def test_validate_rejects_a_role_with_no_prompt_file(client):
+    body = client.post(
+        "/api/pipeline/validate",
+        json=[{"id": "a", "role": "invented_role", "agent": {"vendor": "claude"}}],
+    ).json()
+    assert body["ok"] is False
+    assert "no prompt file" in body["error"]
+
+
+# ---------------------------------------------------------------------------
+# launching with a pipeline
+# ---------------------------------------------------------------------------
+
+
+def test_launch_writes_the_pipeline_for_the_cli(client, monkeypatch):
+    import orchestra.server as server
+
+    spawned = []
+    monkeypatch.setattr(server, "SPAWN", lambda argv: spawned.append(argv) or 1)
+    pipeline = [
+        {
+            "id": "build",
+            "role": "implement",
+            "writes": True,
+            "agent": {"vendor": "claude", "sandbox": "workspace-write"},
+        },
+        {
+            "id": "check",
+            "role": "code_review",
+            "reviews": "build",
+            "agent": {"vendor": "codex"},
+            "instruction": "security only",
+        },
+    ]
+    assert (
+        client.post(
+            "/api/runs", json={"repo": "/tmp/x", "goal": "g", "pipeline": pipeline}
+        ).status_code
+        == 200
+    )
+    (argv,) = spawned
+    written = json.loads(Path(argv[argv.index("--pipeline") + 1]).read_text())
+    assert [s["id"] for s in written] == ["build", "check"]
+    assert written[1]["instruction"] == "security only"
+    # Beside the artifacts it will produce, so the run records what it was told to do.
+    assert Path(argv[argv.index("--pipeline") + 1]).name == "pipeline.json"
+
+
+def test_launch_rejects_a_pipeline_that_could_not_run(client, monkeypatch):
+    """The whole point of validating here: nothing is spawned."""
+    import orchestra.server as server
+
+    spawned = []
+    monkeypatch.setattr(server, "SPAWN", lambda argv: spawned.append(argv) or 1)
+    response = client.post(
+        "/api/runs",
+        json={
+            "repo": "/tmp/x",
+            "goal": "g",
+            "pipeline": [
+                {"id": "a", "role": "implement", "agent": {"vendor": "claude"}},
+                {"id": "a", "role": "code_review", "reviews": "a", "agent": {"vendor": "codex"}},
+            ],
+        },
+    )
+    assert response.status_code == 422
+    assert "duplicate stage id" in response.text
+    assert spawned == []
+
+
+def test_launch_rejects_a_broken_per_item_pipeline(client, monkeypatch):
+    import orchestra.server as server
+
+    spawned = []
+    monkeypatch.setattr(server, "SPAWN", lambda argv: spawned.append(argv) or 1)
+    response = client.post(
+        "/api/runs",
+        json={
+            "repo": "/tmp/x",
+            "items": [
+                {"title": "fine"},
+                {
+                    "title": "broken",
+                    "pipeline": [
+                        {
+                            "id": "r",
+                            "role": "code_review",
+                            "reviews": "gone",
+                            "agent": {"vendor": "codex"},
+                        }
+                    ],
+                },
+            ],
+        },
+    )
+    assert response.status_code == 422
+    assert "not in this pipeline" in response.text
+    assert spawned == []
+
+
+def test_launch_still_works_with_staffing_alone(client, monkeypatch):
+    """No pipeline at all: the CLI builds the default from agent_specs, as it always did."""
+    import orchestra.server as server
+
+    spawned = []
+    monkeypatch.setattr(server, "SPAWN", lambda argv: spawned.append(argv) or 1)
+    assert (
+        client.post(
+            "/api/runs",
+            json={"repo": "/tmp/x", "goal": "g", "agent_specs": {"implement": {"vendor": "codex"}}},
+        ).status_code
+        == 200
+    )
+    (argv,) = spawned
+    assert "--pipeline" not in argv
+
+
+def test_the_kill_marker_names_the_stage_not_only_the_role(client, runs_root, db_path):
+    """Two stages can share a role, so the role alone stopped identifying an invocation."""
+    import subprocess
+    import sys
+
+    _seed(db_path, runs_root)
+    victim = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True
+    )
+    try:
+        logs = runs_root / "r-1" / "i-1" / "logs"
+        meta = json.loads((logs / "investigate.v1.meta.json").read_text())
+        meta.update({"pid": victim.pid, "exit_code": None, "stage": "second_opinion"})
+        (logs / "investigate.v1.meta.json").write_text(json.dumps(meta))
+
+        body = client.post("/api/runs/r-1/items/i-1/kill").json()
+        assert body["stage"] == "second_opinion"
+        marker = json.loads((runs_root / "r-1" / "i-1" / "control.json").read_text())
+        assert marker["stage"] == "second_opinion"
+        # `role` is still written, for a marker read back by an older orchestra.
+        assert marker["role"] == "investigate"
+        assert victim.wait(timeout=10) != 0
+    finally:
+        if victim.poll() is None:
+            victim.kill()
+
+
+def test_the_favicon_is_a_204_rather_than_a_404(client):
+    """One 404 per page load is five lines of noise in the log you read when something
+    is actually wrong."""
+    assert client.get("/favicon.ico").status_code == 204
