@@ -202,6 +202,14 @@ marker left behind by an agent that finished anyway is harmless. The marker is s
 **stage**, because a pipeline may run one role twice and `role` stopped identifying an
 invocation then; an unscoped marker, or one naming only a role, is still honoured.
 
+**The `killed` pause has a second cause, and says which.** A failed call is normally absorbed by
+the reviewer turning it into a rejecting verdict — which costs one round and nothing else. A
+producer that *no stage reviews* has nothing to do that, so it pauses too, with `reason:
+"failed"` rather than `"killed"` and the same retry / skip / abort. Without it the item advances
+on an artifact reading `(no output — runner error: …)`, reaches `finalize`, and reports `done` —
+the exact class of bug `_run_status` exists to prevent. The default pipeline never reaches this:
+both its producers have reviewers.
+
 `skip_investigation` on an item is now shorthand: the default pipeline with its two
 investigation stages dropped.
 

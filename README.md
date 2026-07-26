@@ -456,3 +456,4 @@ Known rough edges: a crash between `implement` and `code_review` can re-enter on
 a registry row still says `investigating` while `implement.v1` is running, because the node
 writes its status when it finishes — the invocation tree shows the truth; and `claude -p` writes
 its stdout in one burst at exit, so a live tail stalls and then floods.
+

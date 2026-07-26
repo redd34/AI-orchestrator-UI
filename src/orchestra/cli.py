@@ -554,6 +554,20 @@ def show(run_id: Annotated[str, typer.Argument(help="The run to inspect.")]) -> 
     else:
         typer.echo(f"run {run_id}")
 
+    # What this run is actually doing. `agent_specs` alone stopped describing that once the
+    # order and the per-stage instructions became yours to set, and an item's own pipeline
+    # may differ from the run's — so it is read off the item rows, which carry the resolved
+    # list, and falls back to the run's own.
+    stages = next(
+        (row["pipeline"] for row in store.list_items(run_id) if row.get("pipeline")),
+        run_row.get("pipeline") if run_row else None,
+    )
+    if stages:
+        typer.echo(f"  pipeline: {pipe.summary(pipe.parse(stages))}")
+        for stage in pipe.parse(stages):
+            if stage.instruction:
+                typer.echo(f"    {stage.id}: {stage.instruction.splitlines()[0][:88]}")
+
     # The registry carries iteration counts; only the checkpointer knows what is pending.
     waiting = {
         row["item_id"]: row["interrupt"] for row in latest_results(values) if row.get("interrupt")

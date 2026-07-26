@@ -346,7 +346,8 @@ function renderPending(rows, alive) {
     const div = el("div", "pending");
     const who = item_id ?? "the item list";
     const at = interrupt.stage ? ` at ${interrupt.stage}` : "";
-    const what = interrupt.kind === "killed" ? `${who}: agent killed${at}`
+    const what = interrupt.kind === "killed"
+      ? `${who}: ${interrupt.reason === "failed" ? "agent failed, nothing reviews it" : "agent killed"}${at}`
       : interrupt.kind === "loop_exhausted" ? `${who}: loop exhausted${at}`
       : `${who}: waiting at the ${interrupt.gate} gate${at}`;
     div.append(el("div", null, `⏸ ${what}`));

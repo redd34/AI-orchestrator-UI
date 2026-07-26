@@ -1123,3 +1123,44 @@ def test_a_thread_with_no_pipeline_rebuilds_the_default(repo, tmp_path):
     result = graph.invoke(state, {"configurable": {"thread_id": "t-pipe-legacy"}})
     assert [s["id"] for s in result["pipeline"]] == ["implement", "code_review"]
     assert [role_of(c) for c in stub.calls] == ["implement", "code_review"]
+
+
+def test_a_failed_producer_nothing_reviews_pauses_instead_of_reporting_done(repo, tmp_path):
+    """The reviewer is what normally absorbs a failed call, by turning it into a rejecting
+    verdict. A pipeline whose producer has no reviewer has nothing to do that, and without
+    this the item advances on an artifact reading "(no output — runner error: …)", reaches
+    finalize, and reports `done`. A `done` that isn't is the class of bug `_run_status`
+    exists to prevent."""
+    pipeline = [
+        {"id": "build", "role": "implement", "agent": STUB_WRITE, "writes": True},
+    ]
+    boom = RunnerResult(ok=False, raw_stdout="", error="the CLI exploded")
+    runner = ScriptedRunner([boom, REPORT])
+    graph = build_work_item_graph(checkpointer=InMemorySaver(), runner_factory=lambda spec: runner)
+    cfg = {"configurable": {"thread_id": "t-pipe-unreviewed"}}
+    paused = graph.invoke(_state(repo, tmp_path, pipeline=pipeline), cfg)
+
+    payload = paused["__interrupt__"][0].value
+    assert payload["kind"] == "killed"
+    # Distinguished from a deliberate kill, because the question is the same but the
+    # explanation is not.
+    assert payload["reason"] == "failed"
+    assert payload["stage"] == "build"
+    assert paused["status"] != "done"
+
+    done = graph.invoke(Command(resume={"decision": "retry"}), cfg)
+    assert done["status"] == "done"
+    assert done.get("interrupted_reason") is None
+    assert runner.call_count == 2
+
+
+def test_a_failed_producer_that_is_reviewed_still_just_costs_a_round(repo, tmp_path):
+    """The pre-existing behaviour, unchanged: the reviewer rejects the missing report."""
+    boom = RunnerResult(ok=False, raw_stdout="", error="the CLI exploded")
+    runner = ScriptedRunner([boom, REJECT, REPORT, APPROVE, REPORT, APPROVE])
+    graph = build_work_item_graph(checkpointer=InMemorySaver(), runner_factory=lambda spec: runner)
+    result = graph.invoke(
+        _state(repo, tmp_path), {"configurable": {"thread_id": "t-pipe-reviewed-failure"}}
+    )
+    assert "__interrupt__" not in result
+    assert result["status"] == "done"

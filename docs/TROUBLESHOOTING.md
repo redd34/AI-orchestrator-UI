@@ -316,3 +316,19 @@ tell the next agent it was rejected when it wasn't.
   `uv run pytest -m slow`.
 - **Import errors on `orchestra.*`** — `pythonpath = ["src"]` is set in `pyproject.toml`; run via
   `uv run` so the project venv is active.
+
+---
+
+## An item paused with "agent failed, nothing reviews it"
+
+Not a kill. A stage's call came back unusable — a crash, a timeout, a CLI that is not
+authenticated — and your pipeline has no stage whose `reviews` names it, so there is nothing to
+turn the failure into a rejecting verdict and spend a round on. The item pauses rather than
+carrying the failure forward, and offers **retry / skip / abort**.
+
+Read the stage's own artifact first: it will contain `(no output — runner error: …)` with the
+actual reason. Then `logs/<stage>.v<n>.log` for whatever the CLI printed.
+
+If you would rather this cost a round than stop the item, give the stage a reviewer. If you
+would rather it never happen, that is what `--gates` and a reviewer are for; a single-stage
+pipeline has no safety net by construction.

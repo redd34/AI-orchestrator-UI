@@ -461,7 +461,19 @@ def build_work_item_graph(
                 )
 
         # `not result.ok` first: the marker must survive a stage that succeeded.
-        interrupted = not result.ok and _consume_control(state, stage, iteration)
+        killed = not result.ok and _consume_control(state, stage, iteration)
+        # A failed producer that nothing reviews has to pause, because the mechanism that
+        # normally absorbs a failed call is the reviewer turning it into a rejecting
+        # verdict — and there isn't one. Without this the item advances on an artifact that
+        # says "(no output — runner error: …)", reaches finalize, and reports `done`. A
+        # `done` that isn't is the exact class of bug `_run_status` exists to prevent.
+        unreviewed = (
+            not result.ok
+            and not killed
+            and not stage.is_review
+            and not any(s.reviews == stage.id for s in stages)
+        )
+        interrupted = killed or unreviewed
 
         update: dict[str, Any] = {
             "iterations": iterations,
@@ -469,6 +481,7 @@ def build_work_item_graph(
             "phase": phase,
             "status": _STATUS_OF_PHASE[phase],
             "interrupted": interrupted,
+            "interrupted_reason": "killed" if killed else ("failed" if unreviewed else None),
             "artifacts": [_artifact(state, stage, iteration, artifact_file, result.ok)],
             f"{phase}_iteration": iteration,
         }
@@ -577,6 +590,10 @@ def build_work_item_graph(
             interrupt(
                 {
                     "kind": "killed",
+                    # Why the call did not come back usable: a deliberate kill, or a
+                    # failure with no reviewer to turn into a rejecting verdict. The
+                    # question — retry, skip or abort — is the same either way.
+                    "reason": state.get("interrupted_reason") or "killed",
                     "phase": pipe.phase_of(stage),
                     "stage": stage.id,
                     "role": stage.role,
@@ -587,7 +604,7 @@ def build_work_item_graph(
             )
         )
         if decision == "abort":
-            update = {"status": "aborted", "interrupted": False}
+            update = {"status": "aborted", "interrupted": False, "interrupted_reason": None}
             _persist(state, config, update)
             return Command(update=update, goto=END)
         if decision == "skip":
@@ -595,7 +612,12 @@ def build_work_item_graph(
             moved = _past_loop(state, stages, stage, gated=True)
         else:
             moved = _at(stages, cursor)
-        update = {**moved, "interrupted": False, "status": _next_status(stages, moved)}
+        update = {
+            **moved,
+            "interrupted": False,
+            "interrupted_reason": None,
+            "status": _next_status(stages, moved),
+        }
         _persist(state, config, update)
         return Command(update=update, goto=moved["next_node"])
 
