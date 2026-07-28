@@ -211,10 +211,26 @@ class RunnerResult(BaseModel):
 
     ok: bool
     raw_stdout: str
+    # The agent's answer, reduced out of `raw_stdout`. The two differ only for a vendor
+    # whose *watchable* output format is a transcript rather than the answer itself:
+    # Claude's `--output-format stream-json` writes one JSON event per line as it works,
+    # and the artifact the next agent reads has to be the answer, not the transcript.
+    #
+    # `None` means "nobody reduced anything" — a result built by hand, or by a stub — and
+    # reads back as `raw_stdout`. An empty *string* is a real answer of nothing, which is
+    # what a transcript cut off before the agent spoke reduces to, and the two must stay
+    # distinguishable: the second has to fall through to the caller's "no output" text
+    # rather than resurrect the transcript.
+    text: str | None = None
     parsed: dict | None = None
     error: str | None = None
     duration_s: float = 0.0
     exit_code: int = 0
+
+    @property
+    def answer(self) -> str:
+        """What the agent said, whether or not a transcript had to be reduced first."""
+        return self.raw_stdout if self.text is None else self.text
 
 
 class Artifact(BaseModel):
@@ -274,6 +290,16 @@ class WorkItemState(TypedDict, total=False):
     # the last write wins and earlier iterations vanish.
     artifacts: Annotated[list[dict], operator.add]
     last_verdict: dict | None
+    # Which stage returned `last_verdict`. A producer must only be handed a rejection from
+    # a reviewer of its *own* loop: "accept anyway" at an exhausted investigation loop
+    # otherwise walks that rejection into the implementer's prompt as feedback on an
+    # implementation that has not happened.
+    last_verdict_stage: str | None
+    # The newest verdict each reviewer stage returned, keyed by the *reviewer's* stage id.
+    # Two reviewers of one producer share a round but not a blocking list, and
+    # `resolved_from_prior` makes each account by name for the items it raised — so one
+    # slot for both makes each answer for the other's findings.
+    verdicts: dict[str, dict]
     # Set when a node observed a failed call it cannot absorb: a deliberate kill, or a
     # producer nothing reviews. The router sends such an item to `killed_stage` instead of
     # advancing. Cleared by that node's exit.

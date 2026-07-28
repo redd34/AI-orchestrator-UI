@@ -9,6 +9,10 @@ CTX = {
     "repo": "/tmp/repo",
     "worktree": "/tmp/wt",
     "iteration": 1,
+    # Whether *this* reviewer has judged this loop before, which is not the same question
+    # as "is this round 2": a second reviewer of one producer first runs at whatever round
+    # the first one let through.
+    "reviewed_before": False,
     "paths": {"investigation": "/tmp/inv.v1.md", "diff": "/tmp/d.patch", "out": "/tmp/o.md"},
     "prior_verdict": None,
 }
@@ -99,10 +103,16 @@ def test_reviewers_are_told_to_account_for_every_prior_blocking_item():
         assert "every" in user.lower()
 
 
-def test_reviewers_stop_raising_new_non_blocking_issues_after_the_first_round():
+def test_reviewers_stop_raising_new_non_blocking_issues_once_they_have_judged_before():
+    """Keyed on this reviewer's own history, not on the round number.
+
+    A pipeline may point two reviewers at one producer; they share the producer's counter,
+    so the second can first run at round 2 having never seen the work. Keyed on the round,
+    the clause below muzzles it on the only look it gets.
+    """
     for role in REVIEWER_ROLES:
-        first = render(role, "codex", {**CTX, "iteration": 1})
-        later = render(role, "codex", {**CTX, "iteration": 2})
+        first = render(role, "codex", {**CTX, "iteration": 2, "reviewed_before": False})
+        later = render(role, "codex", {**CTX, "iteration": 2, "reviewed_before": True})
         needle = "do not raise new non-blocking"
         assert needle not in (first.system + first.user).lower()
         assert needle in (later.system + later.user).lower()

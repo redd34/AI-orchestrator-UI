@@ -115,6 +115,59 @@ def test_real_cli_smoke(tmp_path):
     assert result.parsed["approved"] is True
 
 
+def _event(**fields) -> str:
+    return json.dumps(fields)
+
+
+def test_stream_json_is_requested_so_a_tail_shows_progress(tmp_path):
+    """Plain `-p` writes the whole answer in one flush at exit, so a live tail shows
+    nothing for the length of the call and then everything at once."""
+    argv = _argv(AgentSpec(vendor="claude"), PromptBundle(system="", user="u"), tmp_path)
+    assert _flag_value(argv, "--output-format") == "stream-json"
+    # Not decorative: the CLI refuses --print with stream-json unless it is present.
+    assert "--verbose" in argv
+
+
+def test_reduce_output_returns_the_result_event_not_the_transcript(tmp_path):
+    stdout = "\n".join(
+        [
+            _event(type="system", subtype="init", model="claude-opus-5"),
+            _event(type="assistant", message={"content": [{"type": "text", "text": "thinking"}]}),
+            _event(type="result", subtype="success", is_error=False, result="THE ANSWER"),
+        ]
+    )
+    assert ClaudeRunner().reduce_output(stdout) == ("THE ANSWER", None)
+
+
+def test_reduce_output_reports_an_error_the_transcript_admits_to(tmp_path):
+    """A session can end unhappily and still exit 0; the exit code is all that is
+    otherwise checked, so without this the failure would be saved as the answer."""
+    stdout = _event(type="result", subtype="error_max_turns", is_error=True, result="gave up")
+    text, error = ClaudeRunner().reduce_output(stdout)
+    assert text == "gave up"
+    assert error == "error_max_turns"
+
+
+def test_reduce_output_falls_back_to_assistant_text_when_cut_off(tmp_path):
+    """A killed or timed-out agent never reaches its result event, and what it did say is
+    worth more to the next stage than raw JSONL."""
+    stdout = "\n".join(
+        [
+            _event(type="assistant", message={"content": [{"type": "text", "text": "part one"}]}),
+            _event(type="assistant", message={"content": [{"type": "tool_use", "name": "Read"}]}),
+            _event(type="assistant", message={"content": [{"type": "text", "text": "part two"}]}),
+        ]
+    )
+    assert ClaudeRunner().reduce_output(stdout) == ("part one\npart two", None)
+
+
+def test_reduce_output_leaves_non_transcript_output_alone(tmp_path):
+    """Plain text, and a bare JSON verdict, must survive untouched."""
+    assert ClaudeRunner().reduce_output("just prose\n") == ("just prose\n", None)
+    verdict = '{"approved": true, "confidence": "high", "rationale": "ok"}'
+    assert ClaudeRunner().reduce_output(verdict) == (verdict, None)
+
+
 def test_effort_is_passed_through(tmp_path):
     """Codex sends effort as model_reasoning_effort; Claude must not silently drop it,
     or comparing the two vendors measures the wrong thing."""

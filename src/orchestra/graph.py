@@ -340,8 +340,20 @@ def build_run_graph(
                 "repo": state["target_repo"],
                 "worktree": state["target_repo"],
                 "iteration": 1,
+                "reviewed_before": False,
                 "prior_verdict": None,
-                "paths": {"investigation": "", "diff": "", "out": ""},
+                # Every key `_ctx` builds, because `render` uses StrictUndefined and the
+                # prompt files are the user's to edit: a `paths.prior` added to
+                # `investigate.md` must not make decomposition the one caller that dies.
+                "stage": {},
+                "paths": {
+                    "out": "",
+                    "prior": "",
+                    "prior_investigation": "",
+                    "investigation": "",
+                    "diff": "",
+                    "inputs": {},
+                },
             },
             override=state.get("prompt_overrides", {}).get("master"),
         )

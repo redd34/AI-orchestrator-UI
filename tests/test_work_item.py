@@ -238,7 +238,7 @@ def test_second_investigation_prompt_replays_the_blocking_items(repo, tmp_path):
     graph.invoke(_state(repo, tmp_path), {"configurable": {"thread_id": "t2b"}})
     retry = stub.calls[2].bundle.user
     assert "cites a line that does not exist" in retry
-    assert "Iteration: 2" in retry
+    assert "Round: 2" in retry
 
 
 def test_implementation_reads_the_approved_investigation_version(repo, tmp_path):
@@ -314,18 +314,50 @@ def test_diff_is_captured_from_the_worktree(repo, tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_failed_reviewer_call_becomes_a_blocking_verdict(repo, tmp_path):
+def test_a_failed_review_call_pauses_rather_than_sending_the_producer_back(repo, tmp_path):
+    """Nothing reviews a reviewer, so nothing can turn its failure into feedback.
+
+    The rejecting verdict this used to synthesise says "reviewer did not return a usable
+    verdict" — which reaches the producer as a blocking item to fix, so a full producer
+    round is spent re-deriving work nobody found fault with. Decision 10 still holds where
+    a reviewer *can* absorb a failure; here there is no absorber, so the item asks.
+    """
     failure = RunnerResult(ok=False, raw_stdout="", error="exit 1: boom", exit_code=1)
-    runner = ScriptedRunner([REPORT, failure, REPORT, APPROVE, REPORT, APPROVE])
+    runner = ScriptedRunner([REPORT, failure, APPROVE, REPORT, APPROVE])
     graph = build_work_item_graph(checkpointer=InMemorySaver(), runner_factory=lambda spec: runner)
-    result = graph.invoke(_state(repo, tmp_path), {"configurable": {"thread_id": "t4a"}})
-    assert result["status"] == "done"
-    assert result["investigation_iteration"] == 2
-    verdict_file = _item_dir(tmp_path) / "investigation_review.v1.json"
-    first_verdict = json.loads(verdict_file.read_text())
-    assert first_verdict["approved"] is False
-    assert "boom" in json.dumps(first_verdict)
-    assert result["artifacts"][1]["ok"] is False
+    cfg = {"configurable": {"thread_id": "t4a"}}
+    paused = graph.invoke(_state(repo, tmp_path), cfg)
+
+    payload = paused["__interrupt__"][0].value
+    assert payload["kind"] == "killed"
+    assert payload["reason"] == "failed"
+    assert payload["stage"] == "investigation_review"
+
+    # Retry re-runs the *reviewer*, not the investigator: the report it never judged is
+    # still on disk and is still the current one.
+    done = graph.invoke(Command(resume={"decision": "retry"}), cfg)
+    assert done["status"] == "done"
+    assert done["investigation_iteration"] == 1
+    assert [role_of(c) for c in runner.calls] == [
+        "investigate",
+        "investigation_review",
+        "investigation_review",
+        "implement",
+        "code_review",
+    ]
+
+
+def test_a_failed_review_call_is_not_remembered_as_that_reviewers_own_verdict(repo, tmp_path):
+    """The synthetic verdict must not become the prior the retry has to account for."""
+    failure = RunnerResult(ok=False, raw_stdout="", error="exit 1: boom", exit_code=1)
+    runner = ScriptedRunner([REPORT, failure, APPROVE, REPORT, APPROVE])
+    graph = build_work_item_graph(checkpointer=InMemorySaver(), runner_factory=lambda spec: runner)
+    cfg = {"configurable": {"thread_id": "t4a2"}}
+    graph.invoke(_state(repo, tmp_path), cfg)
+    graph.invoke(Command(resume={"decision": "retry"}), cfg)
+    retry = runner.calls[2].bundle.user
+    assert "did not return a usable verdict" not in retry
+    assert "previously raised these blocking items" not in retry
 
 
 def test_unparseable_verdict_becomes_a_blocking_verdict(repo, tmp_path):
@@ -392,6 +424,24 @@ def test_accept_at_an_exhausted_loop_proceeds_to_implementation(repo, tmp_path):
     assert done["investigation_iteration"] == 1
     assert done["implementation_iteration"] == 1
     assert [role_of(c) for c in stub.calls][-2:] == ["implement", "code_review"]
+
+
+def test_accepting_an_exhausted_investigation_hands_no_rejection_to_the_implementer(repo, tmp_path):
+    """A verdict belongs to the loop that produced it and must not walk into the next one.
+
+    "Accept anyway" leaves the investigation's rejection as the newest verdict in state, so
+    a single `last_verdict` slot opens the implementer's prompt with "a code reviewer
+    rejected your previous attempt" — naming blocking items about a plan, for an
+    implementation that has not happened yet.
+    """
+    graph, stub = _graph([REPORT, REJECT, REPORT, APPROVE])
+    cfg = {"configurable": {"thread_id": "t5d2"}}
+    graph.invoke(_state(repo, tmp_path, max_iterations=1), cfg)
+    graph.invoke(Command(resume={"decision": "accept"}), cfg)
+    implement_prompt = stub.calls[2].bundle.user
+    assert role_of(stub.calls[2]) == "implement"
+    assert "rejected your previous attempt" not in implement_prompt
+    assert "cites a line that does not exist" not in implement_prompt
 
 
 def test_abort_at_an_exhausted_loop_ends_the_item(repo, tmp_path):
@@ -685,8 +735,8 @@ def test_killed_investigate_pauses_with_retry_skip_abort(repo, tmp_path):
 
 
 def test_ordinary_failure_without_marker_still_just_loops(repo, tmp_path):
-    """No marker → a failed call stays a rejecting-verdict iteration (Decision 10)."""
-    graph, stub = _graph([REPORT, {"__error__": "codex fell over"}, REPORT, APPROVE])
+    """No marker → a failed call a reviewer can absorb stays an iteration (Decision 10)."""
+    graph, stub = _graph([{"__error__": "claude fell over"}, REJECT, REPORT, APPROVE])
     cfg = {"configurable": {"thread_id": "t-fail"}}
     result = graph.invoke(_state(repo, tmp_path, gates=["investigation"]), cfg)
     assert result["__interrupt__"][0].value["kind"] == "gate"  # not "killed"
@@ -783,13 +833,17 @@ def test_orphaned_marker_does_not_hijack_a_later_failure(repo, tmp_path):
     _control_file(tmp_path).write_text(
         json.dumps({"action": "interrupt", "role": "investigate", "iteration": 1})
     )
-    # investigate v1 succeeds (the kill lost the race), then code_review times out.
+    # investigate v1 succeeds (the kill lost the race), then code_review times out. That
+    # timeout pauses either way — nothing reviews a reviewer — so what the marker must not
+    # do is change *why*: a stale kill dressing up an unrelated timeout as deliberate is
+    # what sends the human looking for a kill they never made.
     graph, _ = _graph([REPORT, APPROVE, REPORT, {"__error__": "timeout after 1200s"}])
     cfg = {"configurable": {"thread_id": "t-orphan"}}
     result = graph.invoke(_state(repo, tmp_path, max_iterations=1), cfg)
     pending = result["__interrupt__"][0].value
-    assert pending["kind"] == "loop_exhausted", "an ordinary timeout was reported as a kill"
+    assert pending["reason"] == "failed", "an ordinary timeout was reported as a kill"
     assert pending["phase"] == "implementation"
+    assert not _control_file(tmp_path).exists(), "a stale marker is removed, not left lying"
 
 
 def test_marker_naming_this_invocation_still_pauses(repo, tmp_path):
@@ -973,6 +1027,61 @@ def test_two_reviewers_of_one_producer_both_get_a_veto(repo, tmp_path):
     ]
     # Both reviewers share the producer's counter, so v2 of each pairs with build v2.
     assert result["iterations"] == {"build": 2}
+
+
+TWO_REVIEWERS = [
+    {"id": "build", "role": "implement", "agent": STUB_WRITE, "writes": True},
+    {"id": "correctness", "role": "code_review", "agent": STUB, "reviews": "build"},
+    {"id": "security", "role": "code_review", "agent": STUB, "reviews": "build"},
+]
+
+REJECT_SECURITY = {
+    "approved": False,
+    "confidence": "high",
+    "blocking": [{"what": "logs the bearer token", "where": "auth.py:9", "why": "leak"}],
+    "rationale": "no",
+}
+
+
+def test_a_reviewer_answers_its_own_prior_verdict_not_another_reviewers(repo, tmp_path):
+    """Two reviewers share a round; they must not share a blocking list.
+
+    `resolved_from_prior` demands an entry for every prior blocking item by name, so
+    handing the correctness reviewer the security reviewer's findings makes it account for
+    issues it never raised — and, being outside its brief, cannot judge.
+    """
+    graph, stub = _graph([REPORT, APPROVE, REJECT_SECURITY, REPORT, APPROVE, APPROVE])
+    result = graph.invoke(
+        _state(repo, tmp_path, pipeline=TWO_REVIEWERS),
+        {"configurable": {"thread_id": "t-verdict-owner"}},
+    )
+    assert result["status"] == "done"
+    build_v2, correctness_v2, security_v2 = (c.bundle.user for c in stub.calls[3:6])
+
+    # The producer answers the reviewer that actually sent it back.
+    assert "logs the bearer token" in build_v2
+    # The other reviewer approved last round and raised nothing; it is handed nothing.
+    assert "logs the bearer token" not in correctness_v2
+    assert "previously raised these blocking items" not in correctness_v2
+    # The reviewer that did raise it accounts for it.
+    assert "logs the bearer token" in security_v2
+
+
+def test_a_reviewers_first_look_is_not_framed_as_a_re_review(repo, tmp_path):
+    """A second reviewer can first run at iteration 2, having never seen the work.
+
+    The re-review clause muzzles a reviewer — no new non-blocking issues, no new blocking
+    issue unless the revision introduced it — so keying it on the loop's iteration number
+    silences the security pass on the only round it ever gets to look.
+    """
+    graph, stub = _graph([REPORT, REJECT, REPORT, APPROVE, APPROVE])
+    graph.invoke(
+        _state(repo, tmp_path, pipeline=TWO_REVIEWERS),
+        {"configurable": {"thread_id": "t-first-look"}},
+    )
+    correctness_v2, security_v2 = (c.bundle.user for c in stub.calls[3:5])
+    assert "This is a re-review" in correctness_v2, "it judged v1 and is judging v2"
+    assert "This is a re-review" not in security_v2, "it has never seen this work"
 
 
 def test_a_stage_gate_fires_only_when_the_run_lists_its_name(repo, tmp_path):

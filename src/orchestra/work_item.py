@@ -175,14 +175,33 @@ def _verdict_of(result: RunnerResult) -> dict:
         return _reject("reviewer returned an unusable verdict", str(exc))
 
 
-def _prior_verdict(state: WorkItemState) -> dict | None:
-    """The rejection the next agent must answer, or None.
+def _prior_verdict(state: WorkItemState, stages: list[Stage], stage: Stage) -> dict | None:
+    """The rejection *this* stage has to answer, or None.
 
-    An *advancing* verdict is deliberately not passed on: the prompts read `prior_verdict`
-    as "a reviewer rejected your previous attempt", so handing the implementer the
-    investigation's approval would invent a rejection that never happened.
+    A **reviewer** answers its own previous verdict. Two reviewers of one producer share a
+    round but not a blocking list, and `resolved_from_prior` requires an entry for every
+    prior item by name — so a single slot for both makes each account for findings it
+    never raised, outside its own brief and unjudgeable.
+
+    A **producer** answers the reviewer that sent it back, and only a reviewer of its own
+    loop. Otherwise "accept anyway" at an exhausted investigation loop leaves that
+    rejection as the newest verdict in state and the implementer opens on "a code reviewer
+    rejected your previous attempt", about a plan, for work it has not started.
+
+    An *advancing* verdict is never passed on at all: the prompts read `prior_verdict` as
+    "you were rejected", so an approval would invent a rejection that never happened.
     """
-    raw = state.get("last_verdict")
+    verdicts = state.get("verdicts")
+    if verdicts is None:
+        # Checkpointed before per-stage verdicts existed. `last_verdict` is what the graph
+        # read then, so a thread resumed across the upgrade keeps behaving as it did.
+        raw = state.get("last_verdict")
+    elif stage.is_review:
+        raw = verdicts.get(stage.id)
+    elif state.get("last_verdict_stage") in {s.id for s in stages if s.reviews == stage.id}:
+        raw = state.get("last_verdict")
+    else:
+        raw = None
     if not raw:
         return None
     verdict = Verdict(**raw)
@@ -233,11 +252,23 @@ def _ctx(
         "",
     )
     prior = directory / pipe.artifact_name(stage, iteration - 1) if iteration > 1 else None
+    if prior is not None and not prior.exists():
+        # A second reviewer of one producer first runs at whatever round the first one let
+        # through, so its own v1 may never have been written. Naming a file that does not
+        # exist sends an agent hunting for it and then guessing.
+        prior = None
+    verdicts = state.get("verdicts")
     return {
         "item": state["item"],
         "repo": state["target_repo"],
         "worktree": state.get("worktree_path", ""),
         "iteration": iteration,
+        # Whether *this* stage has judged this loop before. The re-review clause has to key
+        # on this rather than on the round number: a second reviewer can first run at
+        # iteration 2, and an iteration-keyed clause tells it not to raise anything new on
+        # the only look it gets. Falls back to the round number for a thread checkpointed
+        # before per-stage verdicts existed, which is exactly what it read then.
+        "reviewed_before": stage.id in verdicts if verdicts is not None else iteration > 1,
         "stage": stage.model_dump(),
         "paths": {
             "out": str(directory / pipe.artifact_name(stage, iteration)),
@@ -249,7 +280,7 @@ def _ctx(
             "diff": _newest_diff(state),
             "inputs": newest,
         },
-        "prior_verdict": _prior_verdict(state),
+        "prior_verdict": _prior_verdict(state, stages, stage),
     }
 
 
@@ -281,6 +312,7 @@ def build_work_item_graph(
         stage: Stage,
         iteration: int,
     ) -> RunnerResult:
+        """Render this stage's prompt and spend the money."""
         spec = stage.agent
         bundle = render(
             stage.role,
@@ -317,8 +349,12 @@ def build_work_item_graph(
         outright. Asking them to meant the investigation artifact was never created and
         the reviewer rejected every iteration for a missing file. The orchestrator owns
         artifact paths for every role, exactly as it already did for verdicts.
+
+        `answer`, not `raw_stdout`: for a vendor whose watchable output is a transcript the
+        two differ, and the reviewer reads this file. Saving the transcript would hand it a
+        screenful of tool calls to review instead of the report.
         """
-        body = result.raw_stdout.strip() or f"(no output — runner error: {result.error})"
+        body = result.answer.strip() or f"(no output — runner error: {result.error})"
         (_item_dir(state) / name).write_text(body, encoding="utf-8")
 
     def _persist(state: WorkItemState, config: RunnableConfig | None, update: dict) -> dict:
@@ -462,18 +498,21 @@ def build_work_item_graph(
 
         # `not result.ok` first: the marker must survive a stage that succeeded.
         killed = not result.ok and _consume_control(state, stage, iteration)
-        # A failed producer that nothing reviews has to pause, because the mechanism that
-        # normally absorbs a failed call is the reviewer turning it into a rejecting
-        # verdict — and there isn't one. Without this the item advances on an artifact that
-        # says "(no output — runner error: …)", reaches finalize, and reports `done`. A
-        # `done` that isn't is the exact class of bug `_run_status` exists to prevent.
-        unreviewed = (
-            not result.ok
-            and not killed
-            and not stage.is_review
-            and not any(s.reviews == stage.id for s in stages)
-        )
-        interrupted = killed or unreviewed
+        # A failed call that no later stage can turn into feedback has to pause. What
+        # normally absorbs one is the reviewer converting it into a rejecting verdict
+        # (Decision 10) — so this is the case where there is no such reviewer, and it
+        # covers two shapes with one rule, because validation forbids reviewing a reviewer:
+        #
+        #   a producer nothing reviews — without this the item advances on an artifact
+        #   reading "(no output — runner error: …)", reaches finalize and reports `done`,
+        #   the exact class of bug `_run_status` exists to prevent;
+        #
+        #   a reviewer, always — the verdict it would synthesise says "reviewer did not
+        #   return a usable verdict", which reaches the *producer* as a blocking item to
+        #   fix. A whole producer round is then spent re-deriving work nobody found fault
+        #   with, against feedback nobody can act on.
+        unabsorbed = not result.ok and not killed and not any(s.reviews == stage.id for s in stages)
+        interrupted = killed or unabsorbed
 
         update: dict[str, Any] = {
             "iterations": iterations,
@@ -481,12 +520,17 @@ def build_work_item_graph(
             "phase": phase,
             "status": _STATUS_OF_PHASE[phase],
             "interrupted": interrupted,
-            "interrupted_reason": "killed" if killed else ("failed" if unreviewed else None),
+            "interrupted_reason": "killed" if killed else ("failed" if unabsorbed else None),
             "artifacts": [_artifact(state, stage, iteration, artifact_file, result.ok)],
             f"{phase}_iteration": iteration,
         }
-        if verdict is not None:
+        # A verdict from a call that never judged anything is not this reviewer's opinion,
+        # so it must not become the prior its retry has to account for by name. The file
+        # is still written — it is the record of the attempt, and the retry overwrites it.
+        if verdict is not None and not interrupted:
             update["last_verdict"] = verdict
+            update["last_verdict_stage"] = stage.id
+            update["verdicts"] = {**(state.get("verdicts") or {}), stage.id: verdict}
 
         if interrupted:
             update |= {"cursor": cursor, "next_node": "killed_stage"}

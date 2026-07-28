@@ -153,6 +153,21 @@ class BaseRunner(ABC):
         for instance). Do not return a shell string; argv is executed without a shell.
         """
 
+    def reduce_output(self, stdout: str) -> tuple[str, str | None]:
+        """Split raw stdout into (the agent's answer, a vendor-reported error).
+
+        Most CLIs print the answer and nothing else, so the default is the identity. It
+        exists for the vendors whose *watchable* output format is a transcript: making a
+        run followable means asking for one event per line as the agent works, and the
+        artifact the next agent reads must still be the answer rather than the log of how
+        it was reached.
+
+        The error half is for a vendor that reports failure in-band. Exit codes are
+        checked first and cover the ordinary cases; this covers the ones that exit 0 and
+        say so in the transcript instead.
+        """
+        return stdout, None
+
     def run(
         self,
         spec: AgentSpec,
@@ -275,11 +290,16 @@ class BaseRunner(ABC):
         elapsed = time.monotonic() - started
         stdout = "".join(chunks)
         stderr = "".join(stderr_lines)
+        # Everything below reads the *answer*, never the transcript it may have arrived
+        # in: a stream-json line mentioning a tool call would otherwise be scanned for
+        # our verdict, and a transcript would be saved as the artifact.
+        text, vendor_error = self.reduce_output(stdout)
 
         if timed_out:
             return RunnerResult(
                 ok=False,
                 raw_stdout=stdout,
+                text=text,
                 error=f"timeout after {timeout}s",
                 duration_s=elapsed,
                 exit_code=-1,
@@ -288,22 +308,35 @@ class BaseRunner(ABC):
             return RunnerResult(
                 ok=False,
                 raw_stdout=stdout,
+                text=text,
                 error=f"exit {exit_code}: {stderr[-2000:].strip()}",
                 duration_s=elapsed,
                 exit_code=exit_code,
             )
+        if vendor_error is not None:
+            return RunnerResult(
+                ok=False,
+                raw_stdout=stdout,
+                text=text,
+                error=vendor_error,
+                duration_s=elapsed,
+                exit_code=exit_code,
+            )
         if not expect_json:
-            return RunnerResult(ok=True, raw_stdout=stdout, duration_s=elapsed)
+            return RunnerResult(ok=True, raw_stdout=stdout, text=text, duration_s=elapsed)
 
-        parsed = extract_json(stdout)
+        parsed = extract_json(text)
         if parsed is None:
             return RunnerResult(
                 ok=False,
                 raw_stdout=stdout,
+                text=text,
                 error="failed to parse a JSON object from agent stdout",
                 duration_s=elapsed,
             )
-        return RunnerResult(ok=True, raw_stdout=stdout, parsed=parsed, duration_s=elapsed)
+        return RunnerResult(
+            ok=True, raw_stdout=stdout, text=text, parsed=parsed, duration_s=elapsed
+        )
 
 
 class StubRunner(BaseRunner):
