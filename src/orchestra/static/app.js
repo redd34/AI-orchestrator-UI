@@ -470,6 +470,9 @@ function select(item, inv, row) {
 }
 
 async function selectFile(path, label) {
+  // Same reason as clicking an invocation: asking for the launch log means you want to
+  // read it, and follow would drag you back to the running agent on the next poll.
+  $("#follow-live").checked = false;
   state.selected = null;
   stopTail();
   $("#detail-header").textContent = label;
