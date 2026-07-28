@@ -65,8 +65,11 @@ this usually means the agent genuinely didn't comply. Check `RunnerResult.raw_st
 always retained. If a role produces this repeatedly, the output contract in
 `prompts/loader.py` needs strengthening.
 
-This is not fatal by design: reviewer nodes convert it into a rejecting verdict, so it costs one
-loop iteration rather than the run.
+This is not fatal by design. From a *producer* a reviewer converts it into a rejecting verdict,
+so it costs one loop iteration rather than the run. From a *reviewer* — nothing reviews a
+reviewer — the item pauses with retry / skip / abort instead, because the verdict it would
+produce ("reviewer did not return a usable verdict") would be sent to a producer that did nothing
+wrong, and cost a full round.
 
 ### The kill button does nothing, or a timeout never fires
 
@@ -319,16 +322,19 @@ tell the next agent it was rejected when it wasn't.
 
 ---
 
-## An item paused with "agent failed, nothing reviews it"
+## An item paused with "agent failed, nothing can absorb it"
 
 Not a kill. A stage's call came back unusable — a crash, a timeout, a CLI that is not
-authenticated — and your pipeline has no stage whose `reviews` names it, so there is nothing to
-turn the failure into a rejecting verdict and spend a round on. The item pauses rather than
-carrying the failure forward, and offers **retry / skip / abort**.
+authenticated — and no stage's `reviews` names it, so there is nothing to turn the failure into a
+rejecting verdict and spend a round on. The item pauses rather than carrying the failure forward,
+and offers **retry / skip / abort**.
 
-Read the stage's own artifact first: it will contain `(no output — runner error: …)` with the
-actual reason. Then `logs/<stage>.v<n>.log` for whatever the CLI printed.
+Two stages reach this, and validation guarantees no third can:
 
-If you would rather this cost a round than stop the item, give the stage a reviewer. If you
-would rather it never happen, that is what `--gates` and a reviewer are for; a single-stage
-pipeline has no safety net by construction.
+- a **producer nobody reviews**. Read its artifact first — it contains `(no output — runner
+  error: …)` with the actual reason — then `logs/<stage>.v<n>.log` for whatever the CLI printed.
+  If you would rather this cost a round than stop the item, give the stage a reviewer.
+- a **reviewer**, always, because a reviewer is never reviewed. `retry` re-runs the review; the
+  artifact it never judged is still on disk and still current, so nothing upstream needs redoing.
+  This is the common one in practice: reviewers run at `xhigh` and time out more than producers
+  do.

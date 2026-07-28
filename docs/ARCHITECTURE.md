@@ -111,13 +111,28 @@ is one small file.
 
 The seam exists because the CLIs are genuinely different:
 
-| | native system prompt | read-only mode | effort |
-|---|---|---|---|
-| `claude -p` | ✅ `--system-prompt-file` | `--permission-mode plan` | `--effort` |
-| `codex exec` | ❌ none — fold into positional prompt | `--sandbox read-only` | `--config model_reasoning_effort=` |
+| | native system prompt | read-only mode | effort | watchable output |
+|---|---|---|---|---|
+| `claude -p` | ✅ `--system-prompt-file` | `--permission-mode plan` | `--effort` | `--output-format stream-json --verbose` |
+| `codex exec` | ❌ none — fold into positional prompt | `--sandbox read-only` | `--config model_reasoning_effort=` | ✅ by default |
 
 `render()` returns `{system, user}`; the Claude runner maps `system` to a file, and Codex
 concatenates the two into one positional argument. One authored prompt, two transports.
+
+**`reduce_output` is the second half of that seam.** Plain `claude -p` writes its whole answer
+in one flush at exit, so a live tail shows nothing for the length of a call and then everything;
+`stream-json` writes one JSON event per line as the agent works, which is what makes a run
+followable. But the artifact the next agent reads has to be the *answer*, not the log of how it
+was reached — a reviewer handed a transcript would review a screenful of tool calls. So
+`BaseRunner.reduce_output(stdout) -> (text, error)` splits the two, defaults to the identity,
+and `RunnerResult.answer` is what every caller reads. `text is None` means nobody reduced
+anything and reads back as `raw_stdout`; an empty *string* is a real answer of nothing, which is
+what a transcript cut off before the agent spoke reduces to, and the two must stay
+distinguishable or that case would resurrect the transcript as the artifact.
+
+The error half exists because a Claude session can end unhappily — a hit turn limit, a refused
+tool — and still exit 0. The exit code is the only other thing checked, so without the flag that
+failure would be saved as an answer.
 
 **`run()` never raises on agent failure.** It returns `ok=False`, and the reviewer node turns
 that into a rejecting verdict — so a failed call costs one loop iteration instead of killing
@@ -173,6 +188,7 @@ producer, plus a captured diff for a writer), and then decides where the item go
 | Situation | Goes to |
 |---|---|
 | the call failed *and* a kill marker named it | `killed` |
+| the call failed and **no stage reviews this one** | `killed`, reason `failed` |
 | a reviewer rejected, rounds left | the stage it `reviews` |
 | a reviewer rejected, rounds spent | `exhausted` |
 | otherwise, and this stage's gate is armed | `gate` |
@@ -204,11 +220,21 @@ invocation then; an unscoped marker, or one naming only a role, is still honoure
 
 **The `killed` pause has a second cause, and says which.** A failed call is normally absorbed by
 the reviewer turning it into a rejecting verdict — which costs one round and nothing else. A
-producer that *no stage reviews* has nothing to do that, so it pauses too, with `reason:
-"failed"` rather than `"killed"` and the same retry / skip / abort. Without it the item advances
-on an artifact reading `(no output — runner error: …)`, reaches `finalize`, and reports `done` —
-the exact class of bug `_run_status` exists to prevent. The default pipeline never reaches this:
-both its producers have reviewers.
+stage that *no stage reviews* has nothing to do that, so it pauses too, with `reason: "failed"`
+rather than `"killed"` and the same retry / skip / abort. One rule covers two shapes, because
+validation forbids reviewing a reviewer:
+
+- a **producer nothing reviews** — without the pause the item advances on an artifact reading
+  `(no output — runner error: …)`, reaches `finalize`, and reports `done`, the exact class of bug
+  `_run_status` exists to prevent;
+- a **reviewer**, always — the verdict it would otherwise synthesise reads "reviewer did not
+  return a usable verdict", and that reaches the *producer* as a blocking item to fix. A whole
+  producer round then goes on re-deriving work nobody found fault with, against feedback nobody
+  can act on. `retry` re-runs the reviewer, which is what the situation actually calls for: the
+  artifact it never judged is still on disk and still current.
+
+Decision 10 is unchanged where it applies — a failed *producer* call that a reviewer can absorb
+still costs one loop iteration and nothing else.
 
 `skip_investigation` on an item is now shorthand: the default pipeline with its two
 investigation stages dropped.
@@ -314,7 +340,9 @@ counter of the stage it reviews.
 The `logs/` triplet is what makes a run watchable. `BaseRunner.run()` uses `Popen` and tees
 stdout to the `.log` as it arrives; `.meta.json` is written **twice** — once on spawn with null
 outcome fields, so a viewer knows a call is in flight and which pid to signal, and again on
-exit with the exit code and timings. Those paths are built by string concatenation, never
+exit with the exit code and timings. For Claude the `.log` holds the stream-json transcript
+rather than the answer — the answer is the artifact beside it, and the page renders the
+transcript as a session. Those paths are built by string concatenation, never
 `with_suffix()`: `Path("investigate.v1").with_suffix(".log")` is `investigate.log`, which would
 fold every iteration into one file.
 
@@ -422,6 +450,25 @@ the browser over `/api/tail` — so an unchanged ~21KB body becomes a 304.
 The invocation tree is discovered from the `logs/` directory rather than derived from a known
 pipeline shape, so it assumes nothing about which stages exist.
 
+### Following a session
+
+The session pane renders the tailed log a line per event: the agent's text as it says it,
+`▸ Tool path` for what it runs, `⤷` for what came back, and a closing line with the duration and
+the cost. Events are matched by name and anything unrecognised is **dropped** rather than the
+reverse — a single `commands_changed` event is a screenful of skill descriptions, and these CLIs
+gain event types regularly. The `raw` toggle is the escape hatch, so nothing is unreachable,
+only quiet; output that is not a transcript at all — `codex exec`, a launch log — falls through
+and is printed verbatim.
+
+A tail arrives in whatever chunks the reader happens to produce, so the partial line at the end
+of one is held back rather than parsed as two broken halves. `eof` flushes it, because the last
+line of a finished log has no newline after it.
+
+**Follow live**, on by default, opens whatever is running, so watching a run costs no clicks.
+Clicking an invocation turns it off: it means "I want to look at this one", and the next poll
+would otherwise drag you back two seconds later. Re-selecting the invocation already being
+watched is skipped, or the tail would restart from byte 0 and replay the whole session.
+
 The launch form used to be the one place that named the default four roles. It now holds no
 vocabulary of its own at all: vendors, efforts, sandboxes, roles, gate names and templates all
 come from `/api/vocabulary`, which reads them off the `Literal`s in `schemas.py`. A second copy
@@ -483,10 +530,11 @@ in a custom pipeline those are whichever stages produced them:
 | Key | Is |
 |---|---|
 | `paths.out` | where this stage's output will be saved |
-| `paths.prior` | this stage's own previous artifact, so a rejected agent revises rather than re-deriving. Empty on round 1 |
+| `paths.prior` | this stage's own previous artifact, so a rejected agent revises rather than re-deriving. Empty on round 1, and empty when the file was never written — a second reviewer first runs at whatever round the first one let through, and naming a file that does not exist sends an agent hunting for it |
 | `paths.investigation` | the newest artifact of the newest `investigate`-role stage, or `""` |
 | `paths.diff` | the newest captured diff |
 | `paths.inputs` | the general form: every stage's newest artifact, keyed by stage id |
+| `reviewed_before` | whether *this* stage has judged this loop before. Not the same question as "is this round 2" — see below |
 
 `implement.md` and `code_review.md` branch on `paths.investigation` being empty, which is what a
 pipeline with no investigation stage produces — rather than pointing an agent at a file that was
@@ -528,9 +576,35 @@ round: each iteration looks like progress and it never terminates. Three things 
 
 - `Verdict.resolved_from_prior` forces the reviewer to account for **every** prior blocking
   item by name — an obsolete one is `n/a` with a reason, never silently dropped.
-- From iteration 2, the prompts forbid raising new non-blocking issues, and new blocking issues
-  only if the revision introduced them.
+- Once a reviewer has judged this loop before, the prompts forbid raising new non-blocking
+  issues, and new blocking issues only if the revision introduced them.
 - Re-review prompts say to check the current code, not the author's summary of it.
+
+### A verdict belongs to the reviewer that wrote it, and to the loop that produced it
+
+State keeps `verdicts: {reviewer stage id -> its newest verdict}` alongside `last_verdict` and
+the `last_verdict_stage` that wrote it, and `_prior_verdict` reads whichever applies:
+
+- a **reviewer** answers its own previous verdict. Two reviewers of one producer share a round
+  but not a blocking list, and `resolved_from_prior` demands an entry for every prior item by
+  name — so one slot for both made the correctness reviewer account for the security reviewer's
+  findings, outside its brief and unjudgeable.
+- a **producer** answers the reviewer that sent it back, and only a reviewer of its own loop.
+  "Accept anyway" at an exhausted investigation loop otherwise leaves that rejection as the
+  newest verdict, and the implementer opens on "a reviewer rejected your previous attempt" —
+  about a plan, for work it has not started.
+
+An *advancing* verdict is never passed on at all, because the prompts read `prior_verdict` as
+"you were rejected".
+
+The same distinction is why the re-review clause keys on `reviewed_before` rather than on the
+round number. Iterations belong to the producer's loop, so the second reviewer of one producer
+first runs at whatever round the first one let through — at iteration 2, on work it has never
+seen. Keyed on the round, the clause that exists to stop a reviewer inventing new objections
+instead silences it on the only look it gets.
+
+A thread checkpointed before `verdicts` existed has neither key; both fall back to what the
+graph read then, so a run resumed across the upgrade keeps behaving as it did.
 
 ---
 

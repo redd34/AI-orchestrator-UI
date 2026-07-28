@@ -255,10 +255,14 @@ kills nothing, and you can keep driving the same run from the CLI while the page
 
 It binds `127.0.0.1`, is single-user, and has **no authentication**. Do not expose it.
 
-Two things to expect before you watch output stream: with `claude -p`, stdout arrives in one
-burst when the process exits, so a live tail shows a long stall and then everything at once —
-the streaming machinery is fine, the vendor CLI is what does not emit incrementally. And
-parallelism is *across* runs — one detached process per run — never within a run.
+Claude agents run under `--output-format stream-json`, so the session pane fills in as the agent
+works: its text as it says it, `▸ Tool path` for what it runs, `⤷` for what came back, and a
+closing line with the duration and the cost. **Follow live** is on by default and opens whatever
+is running; clicking an invocation turns it off, because that means you want to look at that one.
+The `raw` toggle shows the transcript exactly as the CLI wrote it.
+
+One thing to expect: parallelism is *across* runs — one detached process per run — never within
+a run.
 
 ## LangGraph Studio, for graph-level state surgery
 
@@ -453,7 +457,6 @@ instead of 1200s; a crashed item re-driven by every subsequent pass forever; and
 `done` when it had no items at all or when every item had aborted.
 
 Known rough edges: a crash between `implement` and `code_review` can re-enter on a stale verdict;
-a registry row still says `investigating` while `implement.v1` is running, because the node
-writes its status when it finishes — the invocation tree shows the truth; and `claude -p` writes
-its stdout in one burst at exit, so a live tail stalls and then floods.
+and a registry row still says `investigating` while `implement.v1` is running, because the node
+writes its status when it finishes — the invocation tree shows the truth.
 

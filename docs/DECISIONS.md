@@ -72,7 +72,8 @@ of nitpicks each round, so every iteration looks like progress.
 
 **Choice.** A single `Verdict` model. Advance only when `approved and not blocking`. Reviewers
 must account for every prior blocking item by name in `resolved_from_prior` — obsolete ones are
-`n/a` with a reason, never dropped — and from iteration 2 may not raise new non-blocking issues.
+`n/a` with a reason, never dropped — and once a reviewer has judged this loop before (see #30)
+it may not raise new non-blocking issues.
 
 **Consequence.** The loop terminates for the right reason instead of by iteration cap. The
 prompts also tell re-reviewers to check the current code rather than the author's summary of it.
@@ -148,6 +149,10 @@ reserved for programming errors only.
 **Revised:** originally only `ok=False` was handled. A *successful* call returning a malformed
 payload still raised inside the router and killed the run; malformed payloads are now synthesised
 into rejecting verdicts too.
+
+**Revised again (see #31):** a synthesised verdict only makes sense when a reviewer is absorbing
+some *other* stage's failure. A reviewer's own failed call now pauses instead, because the
+verdict it would produce is addressed to a producer that did nothing wrong.
 
 ---
 
@@ -257,7 +262,7 @@ What this costs, plainly:
 - "Live" output is only as live as the vendor makes it. `claude -p` writes stdout in one burst
   at exit, so the tail stalls and then floods. The streaming path is correct — a test with a
   line-buffered script proves it — but true token-by-token output needs a vendor-specific
-  streaming output format, which is a follow-up.
+  streaming output format, which is a follow-up. **Done: see #32.**
 - No authentication. It binds `127.0.0.1` and is single-user; exposing it hands a stranger
   arbitrary process spawning.
 - Kill classification depends on the marker *and* a failed call. An agent that dies without a
@@ -534,3 +539,94 @@ form would be offering a no-op run.
 **Consequence.** The builder cannot go stale, and the same endpoint documents the vocabulary for
 anything else driving the API. The cost is one request on first opening the dialog, cached for
 the page's lifetime.
+
+---
+
+## 29. A verdict belongs to the reviewer that wrote it
+
+**Context.** State held one `last_verdict`, from when there was one reviewer per loop. A
+pipeline may point two at one producer — that is what the `two-reviewers` template is — and they
+share the producer's counter, so they shared the slot too. The correctness reviewer's second
+round therefore opened with the security reviewer's blocking list and `resolved_from_prior`'s
+demand that every prior item be accounted for by name: findings outside its brief, which it could
+not judge and had never raised.
+
+**Choice.** `verdicts: {reviewer stage id -> its newest verdict}`, plus `last_verdict_stage`
+naming who wrote the newest one. A reviewer reads its own; a producer reads `last_verdict` only
+when a reviewer *of its own loop* wrote it.
+
+**Consequence.** Two reviewers stop answering for each other, and a verdict stops walking out of
+the loop that produced it: "accept anyway" at an exhausted investigation loop used to leave that
+rejection as the newest verdict, so the implementer opened on "a reviewer rejected your previous
+attempt" — about a plan, for work it had not started. A synthesised verdict from a call that
+never judged anything is deliberately *not* recorded, or a retry would have to account for
+"reviewer did not return a usable verdict" as its own prior finding.
+
+A thread checkpointed before either key existed falls back to what the graph read then, so a run
+resumed across the upgrade keeps behaving as it did rather than losing a round's accounting.
+
+---
+
+## 30. The re-review clause keys on the reviewer's own history, not on the round number
+
+**Context.** Decision 26 put iterations on the *loop*, keyed by the producer. Decision 5's
+convergence clause — no new non-blocking issues, no new blocking issue unless the revision
+introduced it — was keyed on `iteration > 1`, written when a loop had exactly one reviewer and
+the two were the same question.
+
+**Choice.** The prompts branch on `reviewed_before`: has *this* stage judged this loop before.
+
+**Consequence.** They are not the same question the moment a producer has two reviewers. The
+first can reject at round 1, sending work back before the second ever runs; the second then first
+sees the work at round 2 and, keyed on the round, was told not to raise anything new on the only
+look it gets. A security pass that cannot raise a security issue is worse than no security pass,
+because the verdict says approved.
+
+---
+
+## 31. A failed call nothing can absorb pauses and asks
+
+**Context.** Decision 10 makes a failed call cost one loop iteration: the reviewer turns it into
+a rejecting verdict. That works because something downstream converts the failure into feedback.
+Nothing reviews a reviewer — validation forbids it — so a failed *review* call synthesised a
+verdict reading "reviewer did not return a usable verdict" and sent it to the producer as a
+blocking item to fix. A full producer round then went on re-deriving work nobody had found fault
+with, against feedback nobody could act on.
+
+**Choice.** One rule: a failed call at a stage no other stage reviews pauses at `killed_stage`
+with `reason: "failed"` and the same retry / skip / abort. That is the rule a producer with no
+reviewer already followed; it now covers reviewers, which is every other case it can apply to.
+
+**Consequence.** `retry` re-runs the reviewer, which is what the situation calls for — the
+artifact it never judged is still on disk and still current — instead of paying an implementer to
+rewrite it. Decision 10 is unchanged where it applies. The cost is that an unattended run now
+stops on a reviewer that timed out, rather than grinding through a wasted round; it stops
+*visibly*, in the pane that exists to be answered, which is the trade this project keeps making.
+
+---
+
+## 32. Claude runs under `stream-json`, and `reduce_output` is the seam
+
+**Context.** The follow-up #17 recorded. `claude -p` writes its whole answer in one flush at
+exit, so the invocation pane showed nothing for the length of a call and then everything — the
+one thing a live UI exists to avoid, at exactly the moment someone is watching.
+
+**Choice.** `--output-format stream-json --verbose` (the CLI refuses `--print` with the former
+without the latter), plus `BaseRunner.reduce_output(stdout) -> (text, error)`, which defaults to
+the identity and which the Claude runner overrides.
+
+**Consequence.** The log becomes a transcript, and the artifact must not. A reviewer handed the
+transcript would review a screenful of tool calls instead of the report, so every caller reads
+`RunnerResult.answer` and the reduction happens once, in the runner. `text is None` means nobody
+reduced anything and reads back as `raw_stdout`; an empty *string* is a real answer of nothing —
+what a transcript cut off before the agent spoke reduces to — and collapsing the two would
+resurrect the transcript as the artifact in precisely that case.
+
+The error half of the tuple is not symmetry. A Claude session can end unhappily — a hit turn
+limit, a refused tool — and still exit 0, and the exit code was the only other thing checked, so
+that failure would have been saved as an answer.
+
+Output that is not a transcript is returned untouched, which is what keeps a spec pointed at an
+older CLI, and every test that scripts plain stdout, working. Verified against claude 2.1.220 end
+to end, not reasoned about: transcript in the log, answer in the artifact, verdict parsed from
+the answer.
