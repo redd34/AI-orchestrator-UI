@@ -28,7 +28,19 @@ body { background: var(--bg); color: var(--fg); font: 14px/1.45 ui-monospace, "S
 #tabs { display: flex; gap: 2px; border-bottom: 1px solid var(--line); padding: 0 10px; }
 #tabs button { background: none; border: none; color: var(--dim); padding: 8px 12px; cursor: pointer; font: inherit; }
 #tabs button.active { color: var(--accent); border-bottom: 2px solid var(--accent); }
+#tabs .toggle { color: var(--dim); font-size: 12px; display: flex; align-items: center; gap: 4px; cursor: pointer; padding: 0 4px; }
+#tabs .toggle:first-of-type { margin-left: auto; }
+#tabs .toggle input { accent-color: var(--accent); cursor: pointer; }
 #detail-body { flex: 1; overflow: auto; padding: 14px; white-space: pre-wrap; word-break: break-word; }
+
+/* one line per streamed event: what the agent said, ran, and concluded */
+#detail-body .ev { padding: 1px 0; }
+#detail-body .ev.meta { color: var(--dim); opacity: .8; }
+#detail-body .ev.think { color: var(--dim); font-style: italic; }
+#detail-body .ev.tool { color: var(--accent); }
+#detail-body .ev.res { color: var(--dim); }
+#detail-body .ev.ok { color: var(--ok); }
+#detail-body .ev.bad { color: var(--bad); }
 .item { margin-bottom: 14px; }
 .item > .head { font-weight: 600; margin-bottom: 4px; display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; }
 .item .status { color: var(--dim); font-weight: 400; }
@@ -53,6 +65,7 @@ body { background: var(--bg); color: var(--fg); font: 14px/1.45 ui-monospace, "S
 }
 #pending-box button:hover { border-color: var(--accent); }
 #pending-box button:disabled { opacity: .4; cursor: default; }
+#pending-box .actions input.extra { width: 56px; background: var(--bg); color: var(--fg); border: 1px solid var(--line); border-radius: 6px; padding: 4px 6px; font: inherit; }
 
 /* the run's pipeline, and each item's progress through it */
 #run-pipeline .pipeline-line { color: var(--dim); margin-bottom: 10px; display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }

@@ -29,6 +29,9 @@ const state = {
   vocab: null,      // /api/vocabulary: vendors, efforts, sandboxes, roles, templates
   stages: [],       // the pipeline being built, the builder's single source of truth
   validateTimer: null,
+  // A tail arrives in arbitrary chunks, so the last one is usually half a line. Holding
+  // it back is what stops a JSON event being parsed as two broken halves.
+  streamTail: "",
 };
 
 const $ = (sel) => document.querySelector(sel);
@@ -157,10 +160,31 @@ async function refreshRun() {
     renderRunPipeline(detail);
     renderPending(pending.pending ?? [], detail.run.alive);
     renderItems(detail.items ?? []);
+    followLive(detail);
   } finally {
     state.busy = false;
   }
 }
+
+/** Open whatever is running, so watching a run costs no clicks.
+ *
+ *  Only one agent runs per item at a time and items run sequentially, so "what is running"
+ *  is a single invocation in practice; the newest wins if that ever stops being true.
+ */
+function followLive(detail) {
+  if (!$("#follow-live").checked) return;
+  const running = (detail.items ?? []).flatMap(
+    (item) => (item.invocations ?? []).filter((inv) => inv.running).map((inv) => [item, inv]));
+  if (!running.length) return;
+  const [item, inv] = running[running.length - 1];
+  const sel = state.selected;
+  // Re-selecting would restart the tail from byte 0 and replay the whole session.
+  if (sel && sel.itemId === item.item_id && invKey(sel.inv) === invKey(inv)) return;
+  select(item, inv, rowFor(item.item_id, invKey(inv)));
+}
+
+const rowFor = (itemId, key) => document.querySelector(
+  `#item-tree .inv[data-item="${CSS.escape(itemId)}"][data-inv="${CSS.escape(key)}"]`);
 
 function renderRunHeader(detail) {
   $("#run-title").textContent =
@@ -309,6 +333,9 @@ function invocationRow(item, inv) {
   const sel = state.selected;
   const row = el("div", "inv" + (sel && sel.itemId === item.item_id &&
     invKey(sel.inv) === invKey(inv) ? " selected" : ""));
+  // followLive re-finds this row across the two-second rebuild that replaced it.
+  row.dataset.item = item.item_id;
+  row.dataset.inv = invKey(inv);
   const name = el("span", null, `${inv.stage ?? inv.role} v${inv.iteration}`);
   // A stage id names the step; the role names the prompt behind it. They differ exactly
   // when you asked one prompt for two different things, which is worth being able to see.
@@ -332,7 +359,12 @@ function invocationRow(item, inv) {
     };
     row.append(kill);
   }
-  row.onclick = () => select(item, inv, row);
+  row.onclick = () => {
+    // Clicking one means "I want to look at this one". Leaving follow on would drag you
+    // back to whatever is running on the next poll, two seconds later.
+    $("#follow-live").checked = false;
+    select(item, inv, row);
+  };
   return row;
 }
 
@@ -346,9 +378,10 @@ function renderPending(rows, alive) {
     const div = el("div", "pending");
     const who = item_id ?? "the item list";
     const at = interrupt.stage ? ` at ${interrupt.stage}` : "";
+    const rounds = interrupt.iterations ? ` after ${interrupt.iterations} rounds` : "";
     const what = interrupt.kind === "killed"
-      ? `${who}: ${interrupt.reason === "failed" ? "agent failed, nothing reviews it" : "agent killed"}${at}`
-      : interrupt.kind === "loop_exhausted" ? `${who}: loop exhausted${at}`
+      ? `${who}: ${interrupt.reason === "failed" ? "agent failed, nothing can absorb it" : "agent killed"}${at}`
+      : interrupt.kind === "loop_exhausted" ? `${who}: loop still not converged${rounds}${at}`
       : `${who}: waiting at the ${interrupt.gate} gate${at}`;
     div.append(el("div", null, `⏸ ${what}`));
     if (interrupt.verdict?.rationale) {
@@ -363,6 +396,15 @@ function renderPending(rows, alive) {
       div.append(el("div", null, `  · ${item.item_id}  ${item.title}`));
     }
     const actions = el("div", "actions");
+    // `more` is the one decision that carries a number — how many further rounds this loop
+    // gets — and the server's resume request already pairs the two. Left implicit, a loop
+    // that needed one more round silently gets the default.
+    const extra = document.createElement("input");
+    extra.type = "number";
+    extra.className = "extra";
+    extra.min = "1";
+    extra.value = "2";
+    extra.title = "further rounds to grant this loop";
     // Options come from the payload: a gate, an exhausted loop and a killed agent all
     // offer different answers, and this file must not know which is which.
     for (const option of interrupt.options ?? ["approve", "abort"]) {
@@ -374,6 +416,7 @@ function renderPending(rows, alive) {
         state.resumeGuardUntil = Date.now() + 10000;
         const body = { decision: option };
         if (item_id) body.item = item_id;
+        if (option === "more") body.extra = Math.max(1, Number(extra.value) || 2);
         await api(runPath("/resume"), {
           method: "POST",
           headers: { "content-type": "application/json" },
@@ -386,6 +429,7 @@ function renderPending(rows, alive) {
         setTimeout(refreshRun, 1500);
       };
       actions.append(btn);
+      if (option === "more") { extra.disabled = locked; actions.append(extra); }
     }
     div.append(actions);
     return div;
@@ -433,7 +477,96 @@ async function selectFile(path, label) {
     await api(`/api/file?path=${encodeURIComponent(path)}`).catch(() => `(no ${label} yet)`);
 }
 
-function stopTail() { state.tail?.close(); state.tail = null; }
+function stopTail() { state.tail?.close(); state.tail = null; state.streamTail = ""; }
+
+/* ---- the live session --------------------------------------------------
+ *
+ * A vendor whose output is watchable writes a transcript, not an answer: Claude runs under
+ * `--output-format stream-json`, one JSON event per line, because plain `-p` flushes
+ * everything at exit and a tail of it shows nothing and then all of it. That transcript is
+ * what reaches this pane, so this is where it becomes readable.
+ *
+ * Events are matched by name and anything unrecognised is dropped, rather than the other
+ * way round: a single `commands_changed` event is a screenful of skill descriptions, and
+ * new event types get added to these CLIs regularly. The `raw` toggle is the escape hatch
+ * for everything this decides not to show, so nothing is unreachable — only quiet.
+ *
+ * Output that is not a transcript at all — `codex exec`, `cursor-agent`, a launch log —
+ * falls through and is printed verbatim.
+ */
+
+/** The JSON event on this line, or null if it is not one. */
+function streamEvent(line) {
+  const text = line.trim();
+  if (!text.startsWith("{")) return null;
+  try {
+    const parsed = JSON.parse(text);
+    return parsed && typeof parsed === "object" && parsed.type ? parsed : null;
+  } catch { return null; }
+}
+
+/** Collapse to a single line and cap it: this is a session log, not the artifact. */
+function oneLine(value, limit) {
+  const text = String(value ?? "").replace(/\s+/g, " ").trim();
+  return text.length > limit ? `${text.slice(0, limit)}…` : text;
+}
+
+/** The part of a tool's input worth showing — the path, the command, the pattern. */
+function toolBrief(input) {
+  if (!input || typeof input !== "object") return "";
+  for (const key of ["file_path", "path", "command", "pattern", "url", "description"]) {
+    if (input[key]) return oneLine(input[key], 120);
+  }
+  return oneLine(JSON.stringify(input), 120);
+}
+
+/** `[[cssClass, text], …]` for one event. Empty means "not worth a line". */
+function describeEvent(ev) {
+  if (ev.type === "system") {
+    if (ev.subtype !== "init") return [];
+    return [["meta", `⚙ ${[ev.model, ev.permissionMode, ev.cwd].filter(Boolean).join(" · ")}`]];
+  }
+  if (ev.type === "assistant") {
+    return (ev.message?.content ?? []).flatMap((block) => {
+      if (block?.type === "text" && block.text?.trim()) return [["say", block.text.trim()]];
+      if (block?.type === "thinking") return [["think", `💭 ${oneLine(block.thinking, 200)}`]];
+      if (block?.type === "tool_use") return [["tool", `▸ ${block.name} ${toolBrief(block.input)}`]];
+      return [];
+    });
+  }
+  if (ev.type === "user") {
+    return (ev.message?.content ?? []).flatMap((block) => {
+      if (block?.type !== "tool_result") return [];
+      const body = typeof block.content === "string" ? block.content
+        : (block.content ?? []).filter((c) => c?.type === "text").map((c) => c.text).join("\n");
+      return [[block.is_error ? "bad" : "res", `  ⤷ ${oneLine(body, 160) || "(no output)"}`]];
+    });
+  }
+  if (ev.type === "result") {
+    const took = Number.isFinite(ev.duration_ms) ? ` · ${fmtDuration(ev.duration_ms)}` : "";
+    const cost = Number.isFinite(ev.total_cost_usd) ? ` · $${ev.total_cost_usd.toFixed(3)}` : "";
+    const why = ev.is_error ? ` ${ev.subtype ?? "error"}` : "";
+    return [[ev.is_error ? "bad" : "ok", `${ev.is_error ? "✗" : "✓"} finished${why}${took}${cost}`]];
+  }
+  return [];
+}
+
+/** Append whole lines from `chunk`, holding back the partial one at the end. */
+function appendStream(body, chunk) {
+  // Only chase the bottom if the reader is already there — otherwise scrolling up to read
+  // something is impossible while the agent is still writing.
+  const pinned = body.scrollHeight - body.scrollTop - body.clientHeight < 40;
+  const lines = (state.streamTail + chunk).split("\n");
+  state.streamTail = lines.pop();
+  const raw = $("#raw-stream").checked;
+  for (const line of lines) {
+    if (raw) { body.append(el("div", "ev", line)); continue; }
+    const ev = streamEvent(line);
+    if (!ev) { if (line.trim()) body.append(el("div", "ev", line)); continue; }
+    for (const [cls, text] of describeEvent(ev)) body.append(el("div", `ev ${cls}`, text));
+  }
+  if (pinned) body.scrollTop = body.scrollHeight;
+}
 
 async function renderTab() {
   stopTail();
@@ -463,24 +596,33 @@ async function renderTab() {
     return;
   }
 
-  body.textContent = "";
+  body.replaceChildren();
   const source = new EventSource(`/api/tail?path=${encodeURIComponent(inv.log)}`);
   state.tail = source;
-  source.onmessage = (event) => {
-    body.textContent += JSON.parse(event.data).chunk;
-    body.scrollTop = body.scrollHeight;
-  };
-  source.addEventListener("eof", () => source.close());
+  source.onmessage = (event) => appendStream(body, JSON.parse(event.data).chunk);
+  source.addEventListener("eof", () => {
+    // The last line of a finished log has no newline after it, so it is still held back.
+    appendStream(body, "\n");
+    source.close();
+  });
   source.onerror = () => source.close();
 }
 
 $("#tabs").onclick = (event) => {
   const tab = event.target.dataset?.tab;
-  if (!tab) return;
+  if (!tab) return;  // the follow / raw toggles live here too and are not tabs
   state.tab = tab;
-  for (const b of $("#tabs").children) b.classList.toggle("active", b.dataset.tab === tab);
+  for (const b of $("#tabs").querySelectorAll("button")) {
+    b.classList.toggle("active", b.dataset.tab === tab);
+  }
   renderTab();
 };
+
+// Re-tails from the start: the toggle is about how the same bytes are rendered, and the
+// server has no notion of "the log so far, formatted differently".
+$("#raw-stream").onchange = renderTab;
+// Ticking follow back on should act now, not in two seconds' time.
+$("#follow-live").onchange = () => { if (state.detail) followLive(state.detail); };
 
 /* ---- the pipeline builder ----------------------------------------------
  *

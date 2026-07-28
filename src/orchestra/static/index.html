@@ -30,9 +30,16 @@
       <section id="detail-pane">
         <header id="detail-header"></header>
         <nav id="tabs">
-          <button data-tab="output" class="active" type="button">output</button>
+          <button data-tab="output" class="active" type="button">session</button>
           <button data-tab="prompt" type="button">prompt</button>
           <button data-tab="artifact" type="button">artifact</button>
+          <!-- Follow jumps to whatever is running, so watching a run costs no clicks.
+               Clicking an invocation turns it off: it means "I want to look at this one",
+               and the next poll would otherwise drag you back. -->
+          <label class="toggle" title="Jump to whatever is running. Clicking an invocation turns this off.">
+            <input type="checkbox" id="follow-live" checked> follow live</label>
+          <label class="toggle" title="Show the transcript exactly as the CLI wrote it.">
+            <input type="checkbox" id="raw-stream"> raw</label>
         </nav>
         <pre id="detail-body">select an invocation</pre>
       </section>
